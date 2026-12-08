@@ -552,15 +552,16 @@ function destroyTavernWindow(): void {
   }
 }
 
-function reloadTavern(ignoreCache = false): void {
+function reloadTavern(ignoreCache = false): { success: boolean; reloaded: boolean; reason?: 'no-tavern-open' } {
   if (!tavernWindow || tavernWindow.isDestroyed()) {
-    throw new Error('当前没有已打开的酒馆窗口');
+    return { success: false, reloaded: false, reason: 'no-tavern-open' };
   }
   if (ignoreCache) {
     tavernWindow.webContents.reloadIgnoringCache();
   } else {
     tavernWindow.webContents.reload();
   }
+  return { success: true, reloaded: true };
 }
 
 async function clearTavernData(): Promise<void> {
@@ -694,8 +695,7 @@ function registerIpc(): void {
         return { success: true };
 
       case 'reloadTavern':
-        reloadTavern(Boolean(options?.ignoreCache));
-        return { success: true };
+        return reloadTavern(Boolean(options?.ignoreCache));
 
       case 'clearWebViewData':
         await clearTavernData();

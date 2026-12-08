@@ -219,6 +219,12 @@ export interface ReloadTavernParams {
   ignoreCache?: boolean;
 }
 
+export interface ReloadTavernResult {
+  success: boolean;
+  reloaded: boolean;
+  reason?: 'no-tavern-open' | string;
+}
+
 export interface SuccessResult {
   success: boolean;
 }

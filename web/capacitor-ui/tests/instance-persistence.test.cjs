@@ -105,7 +105,7 @@ test("invalid ports, nonfinite heartbeat, and unknown config fields are discarde
   }]);
   assert.equal(stored.port, undefined);
   assert.deepEqual(plain(stored.config), {
-    listen: true, ipv4: false, ipv6: false, dnsIpv6: false, heartbeat: 0, keepAlive: false,
+    listen: true, ipv4: false, ipv6: false, dnsIpv6: false, heartbeat: 0, keepAlive: false, maxOldSpaceSizeMb: 0,
   });
 });
 
