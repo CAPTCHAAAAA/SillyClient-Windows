@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { assertPlainPath } from './cleanup';
 import { checkSignal } from './operations';
-import { unzipToDir } from './utils';
+import { removeDirWithRetries, renameWithRetries, unzipToDir } from './utils';
 
 function forbidden(segments: string[], includeSecrets: boolean): boolean {
   return segments.some((segment) => ['.git', 'node_modules', '.cache'].includes(segment)
@@ -129,21 +129,28 @@ function validServer(directory: string): boolean {
   }
 }
 
-function flatten(root: string): void {
+async function flatten(root: string, signal?: AbortSignal): Promise<void> {
   while (true) {
+    checkSignal(signal);
     if (validServer(root)) break;
     const entries = fs.readdirSync(root, { withFileTypes: true });
     if (entries.length !== 1 || !entries[0].isDirectory()) break;
     const nested = path.join(root, entries[0].name);
     const tempHolder = path.join(path.dirname(root), `.flatten-${randomUUID()}`);
-    fs.renameSync(nested, tempHolder);
+    await renameWithRetries(nested, tempHolder, { signal, contextLabel: '展平迁移目录' });
     try {
       for (const entry of fs.readdirSync(tempHolder)) {
-        fs.renameSync(path.join(tempHolder, entry), path.join(root, entry));
+        checkSignal(signal);
+        await renameWithRetries(path.join(tempHolder, entry), path.join(root, entry), {
+          signal,
+          contextLabel: '展平迁移文件',
+        });
       }
     } finally {
       if (fs.existsSync(tempHolder)) {
-        fs.rmSync(tempHolder, { recursive: true, force: true });
+        await removeDirWithRetries(tempHolder).catch(() => {
+          fs.rmSync(tempHolder, { recursive: true, force: true });
+        });
       }
     }
   }
@@ -218,7 +225,7 @@ export async function copyMigration(
         signal: options.signal,
         filter: (segments) => !forbidden(segments, options.includeSecrets),
       });
-      flatten(staging);
+      await flatten(staging, options.signal);
     } else {
       throw new Error('Migration requires a directory or ZIP archive');
     }
@@ -249,7 +256,7 @@ export async function copyMigration(
     if (fs.existsSync(resolvedTarget)) throw new Error('Migration target appeared while preparing the copy');
     contentIdentity = await directoryContentIdentity(staging, options.signal, options.ownershipBounds);
     checkSignal(options.signal);
-    await fs.promises.rename(staging, resolvedTarget);
+    await renameWithRetries(staging, resolvedTarget, { signal: options.signal, contextLabel: '提交迁移目录' });
     published = true;
     const stat = fs.lstatSync(resolvedTarget);
     identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;

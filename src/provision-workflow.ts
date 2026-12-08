@@ -53,9 +53,15 @@ export function serverLaunchArguments(port: number, config: any): string[] {
       throw new Error('Invalid runtime configuration: expected a plain object');
     }
   }
-  const supportedKeys = ['listen', 'ipv4', 'ipv6', 'dnsIpv6', 'keepAlive', 'heartbeat'];
+  const supportedKeys = ['listen', 'ipv4', 'ipv6', 'dnsIpv6', 'keepAlive', 'heartbeat', 'maxOldSpaceSizeMb'];
   for (const key of Object.keys(config || {})) {
     if (!supportedKeys.includes(key)) throw new Error(`Unknown runtime configuration key: ${key}`);
+  }
+  const maxOldSpaceSizeMb = config?.maxOldSpaceSizeMb;
+  if (maxOldSpaceSizeMb !== undefined && maxOldSpaceSizeMb !== 0) {
+    if (!Number.isInteger(maxOldSpaceSizeMb) || maxOldSpaceSizeMb < 512 || maxOldSpaceSizeMb > 16384) {
+      throw new Error('Invalid maxOldSpaceSizeMb: expected 0 or integer between 512 and 16384');
+    }
   }
   const args = ['--port', String(port), '--browserLaunchEnabled', 'false'];
   const flags: [string, string, unknown][] = [
@@ -226,8 +232,17 @@ export async function executeProvisionWorkflow(
     paths.ensureDirs();
     await callbacks.stopCurrentServerInternal(true);
     context.check();
+    const mkdirSafe = (dir: string, recursive = false) =>
+      typeof utils.mkdirWithRetries === 'function'
+        ? utils.mkdirWithRetries(dir, { recursive, signal: context.signal })
+        : fs.promises.mkdir(dir, recursive ? { recursive: true } : undefined).then(() => undefined);
+    const renameSafe = (from: string, to: string) =>
+      typeof utils.renameWithRetries === 'function'
+        ? utils.renameWithRetries(from, to, { signal: context.signal, contextLabel: '发布实例目录' })
+        : fs.promises.rename(from, to);
+
     if (!targetExisted) {
-      fs.mkdirSync(path.dirname(targetServerDir), { recursive: true });
+      await mkdirSafe(path.dirname(targetServerDir), true);
       await assertPlainPath(path.dirname(targetServerDir));
     }
     const createdAt = record?.createdAt
@@ -235,7 +250,7 @@ export async function executeProvisionWorkflow(
 
     if (needSource) {
       stagingDirectory = path.join(path.dirname(targetServerDir), `.sillyclient-stage-${randomUUID()}`);
-      fs.mkdirSync(stagingDirectory);
+      await mkdirSafe(stagingDirectory, false);
       progress(5, '安装中');
       if (localZipPath) {
         if (!fs.existsSync(localZipPath)) throw new Error('选择的本地压缩包不存在');
@@ -243,7 +258,7 @@ export async function executeProvisionWorkflow(
         progress(15, '解压本地 zip');
         await utils.unzipToDir(localZipPath, stagingDirectory, { signal: context.signal });
         context.check();
-        flattenExtractedDir(stagingDirectory);
+        await flattenExtractedDir(stagingDirectory, context.signal);
       } else if (zipballUrl) {
         log(`下载: ${zipballUrl}`);
         progress(10, '下载源码');
@@ -255,7 +270,7 @@ export async function executeProvisionWorkflow(
         progress(50, '解压源码');
         await utils.unzipToDir(temporaryArchive, stagingDirectory, { signal: context.signal });
         context.check();
-        flattenExtractedDir(stagingDirectory);
+        await flattenExtractedDir(stagingDirectory, context.signal);
         await fs.promises.rm(temporaryArchive, { force: true });
         temporaryArchive = '';
       } else {
@@ -285,7 +300,7 @@ export async function executeProvisionWorkflow(
       context.check();
       createdContentIdentity = await directoryContentIdentity(stagingDirectory, context.signal);
       context.check();
-      await fs.promises.rename(stagingDirectory, targetServerDir);
+      await renameSafe(stagingDirectory, targetServerDir);
       stagingDirectory = '';
       createdThisRun = true;
       const stat = fs.lstatSync(targetServerDir);
@@ -313,7 +328,7 @@ export async function executeProvisionWorkflow(
     const connectionHost = ipv6Only ? '[::1]' : '127.0.0.1';
     const actualPort = await findAvailablePort(port, log, context.signal, ipv6Only ? '::1' : '127.0.0.1');
     context.check();
-    if (actualPort !== port) log(`端口 ${port} 被占用或保留，改用 ${actualPort}`);
+    if (actualPort !== port) log(`端口 ${port} 被占用或保留，本次临时改用 ${actualPort}（已保留实例原端口配置）`);
 
     if (createdThisRun && !fs.existsSync(path.join(targetServerDir, 'config.yaml'))) {
       writeInstanceConfig(targetServerDir, actualPort, config);
@@ -325,8 +340,12 @@ export async function executeProvisionWorkflow(
 
     let serverExited = false;
     let serverExitCode: number | null = null;
+    let sawOom = false;
     const startupErrorLines: string[] = [];
     const serverLog = (msg: string, level?: string) => {
+      if (msg && /JavaScript heap out of memory|Allocation failed|Reached heap limit/i.test(msg)) {
+        sawOom = true;
+      }
       if (level === 'error' && msg && !/^Server exited \(code=/.test(msg)) {
         startupErrorLines.push(msg.trim());
         if (startupErrorLines.length > 6) startupErrorLines.shift();
@@ -338,13 +357,22 @@ export async function executeProvisionWorkflow(
       serverExited = true;
       serverExitCode = code;
       callbacks.onServerExited(safeInstanceId, context.operationId);
-    }, { args, operationId: context.operationId });
+    }, {
+      args,
+      operationId: context.operationId,
+      maxOldSpaceSizeMb: config?.maxOldSpaceSizeMb,
+    });
 
     progress(95, '等待就绪');
     const ready = await pollUntilReady(actualPort, 180000, log, context.signal, connectionHost, () => serverExited);
     context.check();
     if (!proc.isServerRunning() || serverExited || callbacks.getCurrentOperationId() !== context.operationId) {
       const codePart = serverExitCode !== null ? ` (code=${serverExitCode})` : '';
+      if (sawOom || serverExitCode === 134) {
+        throw new Error(
+          `Node.js 运行内存不足导致进程退出${codePart}：JavaScript heap out of memory，请前往「管理 → 启动参数」调高「运行内存上限 (MB)」后重试`,
+        );
+      }
       const lastErr = startupErrorLines.length > 0 ? `：${startupErrorLines[startupErrorLines.length - 1].slice(0, 200)}` : '';
       throw new Error(`Node.js 进程在启动完成前已退出${codePart}${lastErr}`);
     }

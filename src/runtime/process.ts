@@ -133,52 +133,71 @@ export async function runNpmInstall(
       try { fs.rmSync(orphanPath, { force: true }); } catch {}
     }
   }
-  const args = [
-    getNpmCli(), 'install', '--omit=dev',
-    '--registry', 'https://registry.npmmirror.com', '--no-fund', '--no-audit',
+  const registries = [
+    'https://registry.npmmirror.com',
+    'https://registry.npmjs.org',
   ];
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    checkSignal(signal);
-    onLog(`npm install (${attempt}/3)`);
-    onLog('正在从镜像源安装依赖（首次安装或迁移约需 1-3 分钟，请耐心等待）...', 'info');
-    let elapsed = 0;
-    let heartbeat: NodeJS.Timeout | null = null;
-    const npmLog = (line: string, level?: string) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      if (/^npm (?:warn|notice|http|info)/i.test(trimmed)) {
-        onLog(trimmed, 'info');
-      } else if (/^npm ERR!/i.test(trimmed)) {
-        onLog(trimmed, 'error');
-      } else {
-        onLog(trimmed, level);
-      }
-    };
-    try {
-      heartbeat = setInterval(() => {
-        elapsed += 10;
-        onLog(`依赖安装中（已耗时 ${elapsed}s，请耐心等待）...`, 'info');
-      }, 10000);
-      const result = await runProcess(getNodeExe(), args, {
-        cwd, timeout: 600000, signal, onLog: npmLog,
-      });
+  let lastErrorSummary = '';
+  for (let regIdx = 0; regIdx < registries.length; regIdx++) {
+    const registry = registries[regIdx];
+    const maxAttempts = regIdx === 0 ? 2 : 2;
+    const args = [
+      getNpmCli(), 'install', '--omit=dev',
+      '--registry', registry, '--prefer-offline', '--no-fund', '--no-audit',
+    ];
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       checkSignal(signal);
-      if (result.code === 0) {
-        onLog('npm install completed', 'success');
-        return;
+      onLog(`npm install (${registry}, ${attempt}/${maxAttempts})`);
+      onLog('正在安装依赖（首次安装或迁移约需 1-3 分钟，已下载缓存会自动复用）...', 'info');
+      let elapsed = 0;
+      let heartbeat: NodeJS.Timeout | null = null;
+      const npmLog = (line: string, level?: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        if (/^npm (?:warn|notice|http|info)/i.test(trimmed)) {
+          onLog(trimmed, 'info');
+        } else if (/^npm ERR!|^npm error/i.test(trimmed)) {
+          onLog(trimmed, 'error');
+        } else {
+          onLog(trimmed, level);
+        }
+      };
+      try {
+        heartbeat = setInterval(() => {
+          elapsed += 10;
+          onLog(`依赖安装中（已耗时 ${elapsed}s，请耐心等待）...`, 'info');
+        }, 10000);
+        const result = await runProcess(getNodeExe(), args, {
+          cwd, timeout: 600000, signal, onLog: npmLog,
+        });
+        checkSignal(signal);
+        if (result.code === 0) {
+          onLog('npm install completed', 'success');
+          return;
+        }
+        lastErrorSummary = result.stderr ? result.stderr.slice(-300).trim() : `exit ${result.code}`;
+        onLog(`npm install exited (${result.code})`, 'error');
+        if (result.stderr) onLog(result.stderr.slice(-500), 'error');
+        // 非网络型本地错误（磁盘满/权限/完整性）直接停止，避免盲切源
+        if (result.stderr && /npm (?:ERR!|error) code (?:ENOSPC|EACCES|EPERM|EINTEGRITY|EJSONPARSE|ERESOLVE|EBADENGINE)/i.test(result.stderr)) {
+          throw new Error(`npm 依赖安装失败（${lastErrorSummary.slice(0, 180)}）`);
+        }
+      } catch (error: any) {
+        checkSignal(signal);
+        if (error?.name === 'ProcessTerminationError') throw error;
+        if (error instanceof Error && error.message.startsWith('npm 依赖安装失败')) throw error;
+        lastErrorSummary = error?.message || String(error);
+        onLog(`npm install failed: ${lastErrorSummary}`, 'error');
+      } finally {
+        if (heartbeat) clearInterval(heartbeat);
       }
-      onLog(`npm install exited (${result.code})`, 'error');
-      if (result.stderr) onLog(result.stderr.slice(-500), 'error');
-    } catch (error: any) {
-      checkSignal(signal);
-      if (error?.name === 'ProcessTerminationError') throw error;
-      onLog(`npm install failed: ${error.message}`, 'error');
-    } finally {
-      if (heartbeat) clearInterval(heartbeat);
+      if (attempt < maxAttempts) await delay(2000, signal);
     }
-    if (attempt < 3) await delay(2000, signal);
+    if (regIdx + 1 < registries.length) {
+      onLog(`镜像源 ${registry} 安装失败，自动切换官方源 ${registries[regIdx + 1]}（保留缓存断点续传）...`, 'info');
+    }
   }
-  throw new Error('npm install failed after 3 attempts');
+  throw new Error(`npm install failed across configured registries${lastErrorSummary ? `: ${lastErrorSummary.slice(0, 180)}` : ''}`);
 }
 
 export function resolveGitBridgeDir(): string | null {
@@ -227,23 +246,45 @@ export function applyGitBridgeEnv(env: Record<string, string>, bridgeDir = resol
   return env;
 }
 
+export function applyNodeMemoryLimitEnv(
+  env: Record<string, string>,
+  maxOldSpaceSizeMb?: number,
+): Record<string, string> {
+  if (
+    typeof maxOldSpaceSizeMb === 'number'
+    && Number.isInteger(maxOldSpaceSizeMb)
+    && maxOldSpaceSizeMb >= 512
+    && maxOldSpaceSizeMb <= 16384
+  ) {
+    const cleaned = (env.NODE_OPTIONS || '')
+      .replace(/(?:^|\s)--max-old-space-size=\d+\b/g, '')
+      .trim();
+    const memoryFlag = `--max-old-space-size=${maxOldSpaceSizeMb}`;
+    env.NODE_OPTIONS = cleaned ? `${cleaned} ${memoryFlag}` : memoryFlag;
+  }
+  return env;
+}
+
 export function startServer(
   serverDir: string,
   instanceId: string,
   port: number,
   onLog: (msg: string, level?: string) => void,
   onExit?: (code: number | null) => void,
-  options: { args?: string[]; operationId?: string } = {},
+  options: { args?: string[]; operationId?: string; maxOldSpaceSizeMb?: number } = {},
 ): ChildProcess {
   if (serverProcess && supervisor.owns(serverProcess)) throw new Error('Previous server is still running');
   onLog(`Starting server (port ${port})`);
   const serverEnv = applyGitBridgeEnv(
-    buildEnv({
-      NODE_ENV: 'production',
-      AUTO_LAUNCH: 'false',
-      NO_BROWSER: 'true',
-      SILLYTAVERN_GIT_BACKEND: process.env.SILLYTAVERN_GIT_BACKEND || 'auto',
-    }),
+    applyNodeMemoryLimitEnv(
+      buildEnv({
+        NODE_ENV: 'production',
+        AUTO_LAUNCH: 'false',
+        NO_BROWSER: 'true',
+        SILLYTAVERN_GIT_BACKEND: process.env.SILLYTAVERN_GIT_BACKEND || 'auto',
+      }),
+      options.maxOldSpaceSizeMb,
+    ),
   );
   // Direct invocation leaves takeover scripts untouched and owns the real Node PID.
   const child = spawn(getNodeExe(), ['server.js', ...(options.args || ['--port', String(port)])], {

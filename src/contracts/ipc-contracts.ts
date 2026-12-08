@@ -17,6 +17,8 @@ export interface InstanceConfig {
   dnsIpv6: boolean;
   heartbeat: number;
   keepAlive: boolean;
+  /** Node.js V8 堆内存上限（MB）；0 或缺省表示自动默认，自定义范围 512–16384。 */
+  maxOldSpaceSizeMb?: number;
 }
 
 /** GitHub release 条目 */
@@ -211,6 +213,10 @@ export interface EnterImmersiveParams {
 export interface CloseTavernParams {
   instanceId?: string;
   operationId?: string;
+}
+
+export interface ReloadTavernParams {
+  ignoreCache?: boolean;
 }
 
 export interface SuccessResult {

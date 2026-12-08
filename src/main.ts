@@ -475,6 +475,22 @@ async function enterImmersive(url: unknown, instanceId?: unknown): Promise<void>
     () => tavernWindow === win && !win.isDestroyed(),
   );
 
+  // Menu.setApplicationMenu(null) clears default menu accelerators; restore standard browser refresh hotkeys.
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || tavernWindow !== win || win.isDestroyed()) return;
+    const key = (input.key || '').toLowerCase();
+    const ctrlOrCmd = input.control || input.meta;
+    if (key === 'f5') {
+      event.preventDefault();
+      if (ctrlOrCmd || input.shift) win.webContents.reloadIgnoringCache();
+      else win.webContents.reload();
+    } else if (ctrlOrCmd && !input.alt && key === 'r') {
+      event.preventDefault();
+      if (input.shift) win.webContents.reloadIgnoringCache();
+      else win.webContents.reload();
+    }
+  });
+
   win.webContents.on('did-finish-load', () => {
     if (tavernWindow !== win || win.isDestroyed()) return;
     startTopColorPoll();
@@ -497,9 +513,18 @@ async function enterImmersive(url: unknown, instanceId?: unknown): Promise<void>
   // 主窗口保持可见，不隐藏
 }
 
+function flushTavernStorage(): void {
+  try {
+    session.fromPartition('persist:tavern').flushStorageData();
+  } catch {
+    // ignore
+  }
+}
+
 function exitImmersive(): void {
   tavernViewRevision++;
   stopTopColorPoll();
+  flushTavernStorage();
   destroyTavernWindow();
   currentTavernUrl = null;
   currentTavernInstanceId = null;
@@ -515,11 +540,25 @@ function destroyTavernWindow(): void {
   lastTopColorHex = null;
   const win = tavernWindow;
   tavernWindow = null;
-  try { win.destroy(); } catch { /* ignore */ }
+  flushTavernStorage();
+  try {
+    // 优先优雅关闭以触发页面 beforeunload/IndexedDB 刷盘，无法立即关闭时强制销毁兜底。
+    if (!win.isDestroyed()) {
+      win.close();
+      if (!win.isDestroyed()) win.destroy();
+    }
+  } catch {
+    try { win.destroy(); } catch { /* ignore */ }
+  }
 }
 
-function reloadTavern(): void {
-  if (tavernWindow) {
+function reloadTavern(ignoreCache = false): void {
+  if (!tavernWindow || tavernWindow.isDestroyed()) {
+    throw new Error('当前没有已打开的酒馆窗口');
+  }
+  if (ignoreCache) {
+    tavernWindow.webContents.reloadIgnoringCache();
+  } else {
     tavernWindow.webContents.reload();
   }
 }
@@ -655,7 +694,7 @@ function registerIpc(): void {
         return { success: true };
 
       case 'reloadTavern':
-        reloadTavern();
+        reloadTavern(Boolean(options?.ignoreCache));
         return { success: true };
 
       case 'clearWebViewData':

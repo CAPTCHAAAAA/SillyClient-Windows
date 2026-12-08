@@ -52,20 +52,37 @@ function installGitBridge() {
   const isoHttpPath = resolveModuleFile('isomorphic-git/http/node', 'isomorphic-git-http-node.cjs');
   if (!isoGitPath || !isoHttpPath) return;
 
-  const isomorphicGit = require(isoGitPath);
-  const origHttp = require(isoHttpPath);
-  const hasSystemGit =
-    backend === 'system' ? true : (backend === 'bridge' ? false : hasSystemGitBinary());
+  globalThis.__SILLYCLIENT_GIT_BRIDGE_INSTALLED__ = true;
 
-  let realSimpleGit = null;
-  if (hasSystemGit && backend !== 'bridge') {
-    try {
-      const sgPath = require.resolve('simple-git', { paths: [cwd] });
-      realSimpleGit = require(sgPath);
-    } catch (_) {}
+  const STATIC_CHECK_REPO_ACTIONS = { IS_REPO_ROOT: 'root', IN_TREE: 'tree', BARE: 'bare' };
+  let cachedIsoGit = null;
+  let cachedIsoHttp = null;
+  let cachedRealSimpleGit = undefined;
+  let cachedBridge = null;
+
+  function loadIsoGit() {
+    if (!cachedIsoGit) cachedIsoGit = require(isoGitPath);
+    return cachedIsoGit;
   }
 
-  globalThis.__SILLYCLIENT_GIT_BRIDGE_INSTALLED__ = true;
+  function loadIsoHttp() {
+    if (!cachedIsoHttp) cachedIsoHttp = require(isoHttpPath);
+    return cachedIsoHttp;
+  }
+
+  function loadRealSimpleGit() {
+    if (cachedRealSimpleGit !== undefined) return cachedRealSimpleGit;
+    cachedRealSimpleGit = null;
+    const hasSystemGit =
+      backend === 'system' ? true : (backend === 'bridge' ? false : hasSystemGitBinary());
+    if (hasSystemGit && backend !== 'bridge') {
+      try {
+        const sgPath = require.resolve('simple-git', { paths: [cwd] });
+        cachedRealSimpleGit = require(sgPath);
+      } catch (_) {}
+    }
+    return cachedRealSimpleGit;
+  }
 
   const initBridge = function(fsMod, pathMod, isoGit, baseHttp, realSg) {
     const KNOWN_REPOS = {
@@ -510,17 +527,29 @@ function installGitBridge() {
     return { http, CheckRepoActions, simpleGit };
   };
 
-  const bridge = initBridge(fs, path, isomorphicGit, origHttp, realSimpleGit);
+  function getBridge() {
+    if (!cachedBridge) {
+      cachedBridge = initBridge(fs, path, loadIsoGit(), loadIsoHttp(), loadRealSimpleGit());
+    }
+    return cachedBridge;
+  }
+
+  function simpleGitEntry() {
+    return getBridge().simpleGit.apply(null, arguments);
+  }
   const simpleGitExport = Object.assign(
-    function simpleGitProxy() { return bridge.simpleGit.apply(null, arguments); },
-    { simpleGit: bridge.simpleGit, CheckRepoActions: bridge.CheckRepoActions, default: bridge.simpleGit }
+    function simpleGitProxy() { return simpleGitEntry.apply(null, arguments); },
+    { simpleGit: simpleGitEntry, CheckRepoActions: STATIC_CHECK_REPO_ACTIONS, default: simpleGitEntry }
   );
-  const httpExport = { request: (req) => bridge.http.request(req), default: bridge.http };
+  const httpExport = {
+    request: (req) => getBridge().http.request(req),
+    get default() { return getBridge().http; },
+  };
 
   globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__ = {
     simpleGit: simpleGitExport,
     http: httpExport,
-    isomorphicGit,
+    get isomorphicGit() { return loadIsoGit(); },
   };
 
   const origLoad = Module._load;
@@ -532,22 +561,69 @@ function installGitBridge() {
       if (request === 'isomorphic-git') {
         bypassCjs = true;
         try { return origLoad.apply(this, arguments); }
-        catch (_) { return isomorphicGit; }
+        catch (_) { return loadIsoGit(); }
         finally { bypassCjs = false; }
       }
     }
     return origLoad.apply(this, arguments);
   };
 
-  if (typeof Module.register === 'function') {
-    const isoNamedKeys = Object.keys(isomorphicGit).filter(
-      k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) && k !== 'default'
-    );
-    const isoNamedExports = isoNamedKeys
+  const buildIsoFallbackSource = () => {
+    const iso = loadIsoGit();
+    const isoNamedExports = Object.keys(iso)
+      .filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) && k !== 'default')
       .map(k => `export const ${k} = _g[${JSON.stringify(k)}];`)
       .join(' ');
+    return 'const _g = globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__.isomorphicGit; ' + isoNamedExports + ' export default _g;';
+  };
+
+  // Prefer main-thread synchronous hooks (Node 22.15+): zero worker thread,
+  // zero cross-thread IPC on ESM startup, and isomorphic-git stays unloaded
+  // until an extension Git action is actually invoked.
+  if (typeof Module.registerHooks === 'function') {
+    Module.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === 'simple-git' || specifier === 'simple-git/promise') {
+          return { url: 'sillyclient://simple-git-bridge.mjs', shortCircuit: true };
+        }
+        if (specifier === 'isomorphic-git/http/node') {
+          return { url: 'sillyclient://git-http-bridge.mjs', shortCircuit: true };
+        }
+        if (specifier === 'isomorphic-git') {
+          try { return nextResolve(specifier, context); }
+          catch (_) { return { url: 'sillyclient://isomorphic-git-fallback.mjs', shortCircuit: true }; }
+        }
+        return nextResolve(specifier, context);
+      },
+      load(url, context, nextLoad) {
+        if (url === 'sillyclient://simple-git-bridge.mjs') {
+          return {
+            format: 'module',
+            source: 'const b = globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__.simpleGit; export const CheckRepoActions = b.CheckRepoActions; export const simpleGit = b.simpleGit; export default b.simpleGit;',
+            shortCircuit: true,
+          };
+        }
+        if (url === 'sillyclient://git-http-bridge.mjs') {
+          return {
+            format: 'module',
+            source: 'const h = globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__.http; export const request = h.request; export default h;',
+            shortCircuit: true,
+          };
+        }
+        if (url === 'sillyclient://isomorphic-git-fallback.mjs') {
+          return {
+            format: 'module',
+            source: buildIsoFallbackSource(),
+            shortCircuit: true,
+          };
+        }
+        return nextLoad(url, context);
+      },
+    });
+  } else if (typeof Module.register === 'function') {
     const preloadUrlLiteral = JSON.stringify(pathToFileURL(__filename).href);
     const preloadPathLiteral = JSON.stringify(__filename);
+    const isoGitPathLiteral = JSON.stringify(isoGitPath);
     const ensureExportsSnippet =
       'import { createRequire } from "node:module"; if (!globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__) createRequire(' +
       preloadUrlLiteral +
@@ -555,8 +631,9 @@ function installGitBridge() {
       preloadPathLiteral +
       '); ';
     const loaderSource = `
+      import { createRequire } from 'node:module';
       const ENSURE_EXPORTS = ${JSON.stringify(ensureExportsSnippet)};
-      const ISO_NAMED = ${JSON.stringify(isoNamedExports)};
+      const ISO_GIT_PATH = ${isoGitPathLiteral};
       export async function resolve(specifier, context, nextResolve) {
         if (specifier === 'simple-git' || specifier === 'simple-git/promise') {
           return { url: 'sillyclient://simple-git-bridge.mjs', shortCircuit: true };
@@ -586,9 +663,15 @@ function installGitBridge() {
           };
         }
         if (url === 'sillyclient://isomorphic-git-fallback.mjs') {
+          const req = createRequire(import.meta.url);
+          const iso = req(ISO_GIT_PATH);
+          const isoNamed = Object.keys(iso)
+            .filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) && k !== 'default')
+            .map(k => 'export const ' + k + ' = _g[' + JSON.stringify(k) + '];')
+            .join(' ');
           return {
             format: 'module',
-            source: ENSURE_EXPORTS + 'const _g = globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__.isomorphicGit; ' + ISO_NAMED + ' export default _g;',
+            source: ENSURE_EXPORTS + 'const _g = globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__.isomorphicGit; ' + isoNamed + ' export default _g;',
             shortCircuit: true,
           };
         }

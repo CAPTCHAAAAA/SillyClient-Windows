@@ -123,21 +123,29 @@ export async function downloadWithMirrors(
   throw lastError || new Error('下载失败');
 }
 
-export function flattenExtractedDir(dir: string): void {
+export async function flattenExtractedDir(dir: string, signal?: AbortSignal): Promise<void> {
+  const renameSafe = (from: string, to: string) =>
+    typeof utils.renameWithRetries === 'function'
+      ? utils.renameWithRetries(from, to, { signal, contextLabel: '展平解压目录' })
+      : fs.promises.rename(from, to);
   while (true) {
+    checkSignal(signal);
     if (fs.existsSync(path.join(dir, 'server.js')) && fs.existsSync(path.join(dir, 'package.json'))) break;
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     if (entries.length !== 1 || !entries[0].isDirectory()) break;
     const subdir = path.join(dir, entries[0].name);
     const tempHolder = path.join(path.dirname(dir), `.flatten-${randomUUID()}`);
-    fs.renameSync(subdir, tempHolder);
+    await renameSafe(subdir, tempHolder);
     try {
       for (const entry of fs.readdirSync(tempHolder)) {
-        fs.renameSync(path.join(tempHolder, entry), path.join(dir, entry));
+        checkSignal(signal);
+        await renameSafe(path.join(tempHolder, entry), path.join(dir, entry));
       }
     } finally {
       if (fs.existsSync(tempHolder)) {
-        fs.rmSync(tempHolder, { recursive: true, force: true });
+        await utils.removeDirWithRetries(tempHolder).catch(() => {
+          fs.rmSync(tempHolder, { recursive: true, force: true });
+        });
       }
     }
   }

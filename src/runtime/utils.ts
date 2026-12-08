@@ -213,6 +213,87 @@ export function removeDir(dirPath: string): void {
   }
 }
 
+const RETRYABLE_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const DEFAULT_FS_RETRY_DELAYS_MS = [150, 300, 500, 800, 1200];
+
+/** Windows 解压后文件可能被 Defender/索引服务短暂占用，带退避重试重命名并在最终失败时保留原错误码。 */
+export async function renameWithRetries(
+  fromPath: string,
+  toPath: string,
+  options: {
+    signal?: AbortSignal;
+    retryDelaysMs?: number[];
+    contextLabel?: string;
+    renameImpl?: (oldPath: string, newPath: string) => Promise<void>;
+  } = {},
+): Promise<void> {
+  const retryDelaysMs = options.retryDelaysMs ?? DEFAULT_FS_RETRY_DELAYS_MS;
+  const renameImpl = options.renameImpl ?? fs.promises.rename;
+  const label = options.contextLabel || '移动文件或目录';
+  const maxAttempts = retryDelaysMs.length + 1;
+  let lastError: any = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    checkSignal(options.signal);
+    try {
+      await renameImpl(fromPath, toPath);
+      return;
+    } catch (error: any) {
+      lastError = error;
+      const code = typeof error?.code === 'string' ? error.code.toUpperCase() : '';
+      if (!RETRYABLE_FS_CODES.has(code) || attempt >= retryDelaysMs.length) {
+        if (RETRYABLE_FS_CODES.has(code)) {
+          const wrapped = new Error(
+            `${label}失败（${code}）：目标目录正被杀毒软件、文件资源管理器或系统权限占用，请关闭占用窗口或换用非受保护目录后重试（${error.message}）`,
+          ) as NodeJS.ErrnoException;
+          wrapped.code = code;
+          throw wrapped;
+        }
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+  }
+  throw lastError;
+}
+
+/** 创建目录（含瞬时句柄占用重试与 Windows 受保护目录 EPERM/EACCES 友好提示，保留原始错误码）。 */
+export async function mkdirWithRetries(
+  targetPath: string,
+  options: {
+    recursive?: boolean;
+    signal?: AbortSignal;
+    retryDelaysMs?: number[];
+    mkdirImpl?: (dir: string, opts?: fs.MakeDirectoryOptions) => Promise<string | undefined>;
+  } = {},
+): Promise<void> {
+  const retryDelaysMs = options.retryDelaysMs ?? [100, 250, 500];
+  const mkdirImpl = options.mkdirImpl ?? fs.promises.mkdir;
+  const maxAttempts = retryDelaysMs.length + 1;
+  let lastError: any = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    checkSignal(options.signal);
+    try {
+      await mkdirImpl(targetPath, options.recursive ? { recursive: true } : undefined);
+      return;
+    } catch (error: any) {
+      lastError = error;
+      const code = typeof error?.code === 'string' ? error.code.toUpperCase() : '';
+      if (!RETRYABLE_FS_CODES.has(code) || attempt >= retryDelaysMs.length) {
+        if (RETRYABLE_FS_CODES.has(code)) {
+          const wrapped = new Error(
+            `创建目录被系统拒绝（${code}）：所选位置可能受系统权限或 Windows 安全中心「受控文件夹访问」保护，请更换至普通用户目录（如 D:\\SillyClient）后重试（${error.message}）`,
+          ) as NodeJS.ErrnoException;
+          wrapped.code = code;
+          throw wrapped;
+        }
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+  }
+  throw lastError;
+}
+
 /** Windows 进程释放文件句柄可能稍有延迟，删除实例时等待并验证目录确实消失。 */
 export async function removeDirWithRetries(dirPath: string): Promise<void> {
   for (let attempt = 0; attempt < 6; attempt += 1) {
