@@ -144,11 +144,6 @@ export async function downloadFile(
   }
 }
 
-/** 复制文件 */
-export function copyFile(src: string, dest: string): void {
-  fs.copyFileSync(src, dest);
-}
-
 /** 用临时文件替换目标，支持 Windows 上连续覆盖同名封面。 */
 export function replaceFile(src: string, dest: string): void {
   const temporary = `${dest}.tmp-${process.pid}-${Date.now()}`;
@@ -159,57 +154,6 @@ export function replaceFile(src: string, dest: string): void {
   } catch (error) {
     fs.rmSync(temporary, { force: true });
     throw error;
-  }
-}
-
-/** 递归复制目录 */
-export function copyDir(src: string, dest: string): void {
-  if (!fs.existsSync(dest)) {
-    fs.mkdirSync(dest, { recursive: true });
-  }
-  const entries = fs.readdirSync(src, { withFileTypes: true });
-  for (const entry of entries) {
-    const srcPath = path.join(src, entry.name);
-    const destPath = path.join(dest, entry.name);
-    if (entry.isDirectory()) {
-      copyDir(srcPath, destPath);
-    } else {
-      copyFile(srcPath, destPath);
-    }
-  }
-}
-
-/** 计算目录大小（字节），默认跳过 node_modules 和 .git 避免递归 30000+ 文件引起严重主线程阻塞 */
-export function dirSize(dirPath: string, includeHeavy = false): number {
-  if (!fs.existsSync(dirPath)) return 0;
-  let size = 0;
-  try {
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!includeHeavy && (entry.name === 'node_modules' || entry.name === '.git' || entry.name === '.cache')) {
-        continue;
-      }
-      const fullPath = path.join(dirPath, entry.name);
-      if (entry.isDirectory()) {
-        size += dirSize(fullPath, includeHeavy);
-      } else {
-        try {
-          size += fs.statSync(fullPath).size;
-        } catch {
-          // ignore
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return size;
-}
-
-/** 递归删除目录 */
-export function removeDir(dirPath: string): void {
-  if (fs.existsSync(dirPath)) {
-    fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 }
 
@@ -309,14 +253,6 @@ export async function removeDirWithRetries(dirPath: string): Promise<void> {
   if (fs.existsSync(dirPath)) throw new Error(`目录仍被占用：${dirPath}`);
 }
 
-/** 格式化文件大小 */
-export function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
 /** 写文本文件 */
 export function writeText(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
@@ -324,18 +260,4 @@ export function writeText(filePath: string, content: string): void {
     fs.mkdirSync(dir, { recursive: true });
   }
   fs.writeFileSync(filePath, content, 'utf-8');
-}
-
-/** 读文本文件 */
-export function readText(filePath: string): string | null {
-  try {
-    return fs.readFileSync(filePath, 'utf-8');
-  } catch {
-    return null;
-  }
-}
-
-/** 判断路径是否存在 */
-export function exists(p: string): boolean {
-  return fs.existsSync(p);
 }

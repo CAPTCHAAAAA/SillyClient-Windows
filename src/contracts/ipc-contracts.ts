@@ -248,6 +248,8 @@ export interface GetInstanceInfoParams {
   installPath?: string;
   installPathMode?: InstallPathMode;
   port?: number;
+  /** 仅查询状态时传 false，跳过目录扫描并返回 sizeBytes: 0。 */
+  includeSize?: boolean;
 }
 
 export interface PingUrlParams {

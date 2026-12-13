@@ -20,7 +20,7 @@ export async function migrateInstanceInternal(
   context: OperationContext,
   notifyEvent: (eventName: string, data: any) => void,
 ): Promise<MigrateInstanceResult> {
-  const { sourcePath, targetPath, instanceId = `migrated-${Date.now()}`, mode = 'copy', includeSecrets = false } = options || {};
+  const { sourcePath, targetPath, mode = 'copy', includeSecrets = false } = options || {};
   const cleanSourcePath = (typeof sourcePath === 'string') ? sourcePath.trim().replace(/^["']|["']$/g, '').trim() : '';
   if (!cleanSourcePath) throw new Error('缺少来源路径');
 

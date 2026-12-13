@@ -10,7 +10,7 @@ const vm = require('node:vm');
 const ts = require('typescript');
 
 const project = path.resolve(__dirname, '..');
-const temporaryRoot = path.resolve(project, '..', '..', 'Local', '\u4e34\u65f6');
+const temporaryRoot = path.resolve(project, '..', '..', 'Local', 'tmp');
 const originalPaths = fs;
 
 function fixture(t) {
@@ -226,6 +226,7 @@ function pluginHarness(t, callbacks = {}) {
   };
   const load = loader({
     './runtime/paths': paths, './paths': paths,
+    ...(callbacks.directorySize ? { './runtime/directory-stats': { directorySize: callbacks.directorySize } } : {}),
     './runtime/process': fakeProcesses, './process': fakeProcesses,
     './runtime/utils': utils,
     './runtime/companion-presets': { installCompanionPreset: () => ({ commit() {}, rollback() {}, applied: false }) },
@@ -1316,6 +1317,22 @@ test('unchanged instance scan reads one registry snapshot and writes zero replac
   assert.equal(reads, 1);
   assert.equal(writes, 0);
   assert.equal(fs.readFileSync(harness.paths.instanceRegistryPath, 'utf8'), before);
+});
+
+test('getInstanceInfo skips disk size only when explicitly disabled', async (t) => {
+  let scans = 0;
+  const { plugin, paths } = pluginHarness(t, { directorySize: async () => { scans++; return 321; } });
+  const instanceId = 'metadata';
+  const directory = paths.serverDirFor(instanceId);
+  serverFiles(directory);
+  const info = await plugin.handle('getInstanceInfo', { instanceId, includeSize: false });
+  assert.equal(info.path, directory);
+  assert.equal(info.version, '1.19.0');
+  assert.equal(info.sizeBytes, 0);
+  assert.equal(scans, 0);
+  assert.equal((await plugin.handle('getInstanceInfo', { instanceId })).sizeBytes, 321);
+  assert.equal((await plugin.handle('getInstanceInfo', { instanceId, includeSize: true })).sizeBytes, 321);
+  assert.equal(scans, 2);
 });
 
 test('atomic registry replacement preserves the old file on rename failure and refuses corrupted data', async (t) => {

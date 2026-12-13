@@ -52,6 +52,7 @@ interface RestorePlan {
 }
 
 const TTL = 5 * 60_000;
+const MIN_CACHE_AGE_MS = 24 * 60 * 60_000;
 const MAX_FILE = 32 * 1024 * 1024;
 const MAX_TREE = 256 * 1024 * 1024;
 const MAX_ENTRIES = 8192;
@@ -366,7 +367,9 @@ export class InstanceMaintenanceService {
         const cacheStat = await assertPlainPath(cache);
         if (owner.revision !== 1 || owner.owner !== 'sillyclient' || owner.instanceId !== instanceId
           || owner.payload !== 'download.zip' || owner.sha256 !== payload.digest || owner.sizeBytes !== payload.bytes.length) continue;
-        await add(cache, 'download_cache', '已核验的下载缓存');
+        const cutoff = this.now() - MIN_CACHE_AGE_MS;
+        if (![cacheStat, marker.stat, payload.stat].every(stat => stat.mtimeMs <= cutoff)) continue;
+        await add(cache, 'download_cache', '已核验的过期下载缓存');
       } catch { scan.warnings.push(`${relativeName(scope.directory, cache)} 归属无法校验，已保留`); }
     }
     await this.available(instanceId, scope);

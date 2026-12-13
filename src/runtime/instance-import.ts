@@ -1,9 +1,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import AdmZip from 'adm-zip';
-import { assertPlainPath } from './cleanup';
 import { checkSignal } from './operations';
+import { assertPlainPath } from './cleanup';
 import * as paths from './paths';
 import * as instanceStore from './instances';
 import * as proc from './process';
@@ -319,46 +320,57 @@ export async function exportInstance(options: {
     // 没有用户选定的目标时，只能落到软件安装目录内的 exports。
     // 绝不静默写入用户的 Downloads / Desktop / Documents。
     const targetDir = paths.exportsDir;
-    await fs.promises.mkdir(targetDir, { recursive: true });
 
     const now = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const baseName = path.basename(directory);
     zipFile = path.join(targetDir, `${baseName}-${stamp}.zip`);
-  } else {
-    await fs.promises.mkdir(path.dirname(zipFile), { recursive: true });
   }
 
-  const zip = new AdmZip();
-
-  function walk(current: string, base: string) {
-    const list = fs.readdirSync(current);
-    for (const file of list) {
-      checkSignal(options.signal);
-      if (['.git', 'node_modules', '.cache'].includes(file)
-        || file.startsWith('.sillyclient-')
-        || file.startsWith('.sc-import-tmp-')) {
-        continue;
-      }
-      const full = path.join(current, file);
-      const rel = path.relative(base, full).replace(/\\/g, '/');
-      const stat = fs.statSync(full);
-      if (stat.isDirectory()) {
-        zip.addFile(`${rel}/`, Buffer.alloc(0));
-        walk(full, base);
-      } else if (stat.isFile()) {
-        zip.addLocalFile(full, path.dirname(rel).replace(/\\/g, '/'));
-      }
-    }
+  await assertPlainPath(directory);
+  const source = await fs.promises.realpath(directory);
+  const parent = path.dirname(path.resolve(zipFile));
+  await fs.promises.mkdir(parent, { recursive: true });
+  await assertPlainPath(parent);
+  // Windows 的 8.3 短路径可能与同一目录的实际文件名不同。
+  const target = path.join(await fs.promises.realpath(parent), path.basename(zipFile));
+  const relative = path.relative(source, target);
+  if (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)) {
+    throw new Error('请将备份保存到实例目录之外');
   }
+  checkSignal(options.signal);
+  const temporary = path.join(path.dirname(target), `.sc-export-tmp-${randomUUID()}`);
+  try {
+    await writeExportArchive(source, temporary, options.signal);
+    const stat = await assertPlainPath(temporary);
+    if (!stat.isFile() || !stat.size) throw new Error('无法生成实例备份');
+    checkSignal(options.signal);
+    await fs.promises.rename(temporary, target);
+    return { path: zipFile, bytes: stat.size };
+  } catch (error) {
+    await fs.promises.rm(temporary, { force: true });
+    throw error;
+  }
+}
 
-  walk(directory, directory);
-  zip.writeZip(zipFile);
-
-  const finalStat = fs.statSync(zipFile);
-  return {
-    path: zipFile,
-    bytes: finalStat.size,
-  };
+async function writeExportArchive(directory: string, temporary: string, signal?: AbortSignal): Promise<void> {
+  // AdmZip 压缩期间无法轮询取消信号；等线程退出、文件句柄释放后再清理临时文件。
+  const worker = new Worker(path.join(__dirname, 'instance-export-worker.js'), {
+    workerData: { directory, temporary },
+  });
+  const abort = () => { void worker.terminate(); };
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    let failure: Error | undefined;
+    const code = await new Promise<number>((resolve) => {
+      worker.once('error', (error) => { failure = error; });
+      worker.once('exit', resolve);
+    });
+    checkSignal(signal);
+    if (failure) throw failure;
+    if (code !== 0) throw new Error(`导出线程异常退出 (${code})`);
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
 }

@@ -1,6 +1,6 @@
 {
   "name": "sillyclient-windows",
-  "version": "1.15.5",
+  "version": "1.15.6",
   "description": "SillyClient for Windows",
   "main": "dist/main.js",
   "scripts": {

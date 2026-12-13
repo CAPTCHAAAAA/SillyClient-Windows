@@ -204,6 +204,7 @@ test("component delegates clamped navigation to the scroll controller and scopes
   assert.match(styles, /\.carousel-pagination\s*\{\s*color: #fff;/);
   assert.match(styles, /\.carousel-pagination\.is-light\s*\{\s*color: #1a1625;/);
   assert.match(styles, /\.carousel-pagination__mover\s*\{[^}]*transition: none;/);
-  assert.match(styles, /\.motion-panel-stack\s*\{[^}]*transition: height var\(--motion-dissolve\)/);
+  assert.match(styles, /--motion-switch:\s*var\(--motion-dissolve\)\s+var\(--motion-dissolve-ease\)/);
+  assert.match(styles, /\.motion-panel-stack\s*\{[^}]*transition: height var\(--motion-switch\)/);
   assert.match(styles, /\.carousel-pagination__dot-coverage\s*\{\s*transition: none;/);
 });

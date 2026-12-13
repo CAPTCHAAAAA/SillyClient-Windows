@@ -160,8 +160,7 @@ test("Android wiring scopes navigation to the dedicated view and preserves downl
   assert.ok(enter.indexOf("instanceId.isNullOrBlank()") < enter.indexOf("if (isWebViewVisible)"));
   assert.ok(enter.indexOf("openExternalUrl(targetUrl)") < enter.indexOf("currentTavernInstanceId = requestedInstanceId"));
   assert.ok(plugin.indexOf("instanceId == null && target != null") < plugin.indexOf("val credentials = instanceId?.let"));
-  assert.ok(activity.includes("request.isForMainFrame"));
-  assert.ok(activity.includes("tavernStaticGateway.shouldInterceptRequest(request)"));
+  assert.match(activity, /TavernResourcePolicy\.allows\(\s*session\.url,\s*request\.url\.toString\(\),\s*request\.method,\s*request\.isForMainFrame,\s*isCurrentStaticSession\(session\)\s*\)\s*\)\s*session\.staticGateway\.shouldInterceptRequest\(request\)\s*\{\s*isCurrentStaticSession\(session\)\s*\}/);
   assert.ok(activity.includes('addJavascriptInterface(tavernDownloadBridge, "SillyClientAndroidDownloads")'));
   assert.ok(activity.includes("requestTavernUrlDownload(url, contentDisposition, mimeType, contentLength)"));
   assert.ok(activity.includes("Intent.CATEGORY_APP_BROWSER"));

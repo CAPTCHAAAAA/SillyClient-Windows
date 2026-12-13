@@ -94,7 +94,7 @@ export function serverLaunchArguments(port: number, config: any): string[] {
 export async function pollUntilReady(
   port: number,
   timeoutMs: number,
-  log: (msg: string, level?: string) => void,
+  _log: (msg: string, level?: string) => void,
   signal?: AbortSignal,
   host = '127.0.0.1',
   hasExited?: () => boolean,

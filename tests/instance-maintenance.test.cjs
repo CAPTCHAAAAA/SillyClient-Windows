@@ -7,7 +7,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const ts = require('typescript');
 
 const project = path.resolve(__dirname, '..');
-const temporaryRoot = path.resolve(project, '..', '..', 'Local', '\u4e34\u65f6');
+const temporaryRoot = path.resolve(project, '..', '..', 'Local', 'tmp');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function loader(overrides = {}) {

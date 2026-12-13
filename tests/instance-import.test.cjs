@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const { randomBytes } = require('node:crypto');
 const AdmZip = require('adm-zip');
 
 // 测试必须隔离到临时 LOCALAPPDATA：绝不能读写真实用户目录（Downloads / Desktop / Documents）。
@@ -152,5 +153,62 @@ test('instance-import unit tests', async (t) => {
     const expEntries = expZip.getEntries().map((e) => e.entryName.replace(/\\/g, '/'));
     assert.ok(expEntries.includes('server.js'));
     assert.ok(expEntries.some((e) => e.startsWith('data/')));
+  });
+
+  const exportDir = path.join(tmpDir, 'worker-exports');
+  fs.mkdirSync(exportDir);
+  const targetZipPath = path.join(exportDir, 'saved.zip');
+  const request = { instanceId: 'test-inst', installPath: instanceDir, targetZipPath };
+  await t.test('export rejects external junctions and cycles without replacing the previous backup', async () => {
+    fs.writeFileSync(targetZipPath, 'previous');
+    const link = path.join(dataDir, 'link');
+    for (const target of [exportDir, instanceDir]) {
+      fs.symlinkSync(target, link, 'junction');
+      try {
+        await assert.rejects(exportInstance(request), /链接/);
+        assert.equal(fs.readFileSync(targetZipPath, 'utf8'), 'previous');
+        assert.deepEqual(fs.readdirSync(exportDir), ['saved.zip']);
+      } finally {
+        fs.unlinkSync(link);
+      }
+    }
+    await assert.rejects(exportInstance({ ...request, targetZipPath: path.join(instanceDir, 'server.js') }), /实例目录之外/);
+    assert.equal(fs.readFileSync(path.join(instanceDir, 'server.js'), 'utf8'), 'console.log("server");');
+  });
+
+  await t.test('export keeps the main loop responsive and cancellation preserves the previous backup', async () => {
+    const data = randomBytes(8 * 1024 * 1024);
+    const largeFile = path.join(dataDir, 'large.bin');
+    fs.writeFileSync(largeFile, data);
+    fs.writeFileSync(targetZipPath, 'previous');
+    const controller = new AbortController();
+    const pending = exportInstance({ ...request, signal: controller.signal });
+    const abort = setTimeout(() => controller.abort(), 40);
+    try {
+      await assert.rejects(pending, { name: 'AbortError' });
+      assert.equal(fs.readFileSync(targetZipPath, 'utf8'), 'previous');
+      assert.deepEqual(fs.readdirSync(exportDir), ['saved.zip']);
+      let ticks = 0;
+      const timer = setInterval(() => { ticks++; }, 5);
+      try {
+        const result = await exportInstance(request);
+        assert.ok(ticks > 1, `only ${ticks} heartbeat(s) while exporting`);
+        assert.equal(result.bytes, fs.statSync(targetZipPath).size);
+        assert.deepEqual(new AdmZip(targetZipPath).readFile('data/large.bin'), data);
+      } finally {
+        clearInterval(timer);
+      }
+    } finally {
+      clearTimeout(abort);
+      fs.unlinkSync(largeFile);
+    }
+  });
+
+  await t.test('export cleans its temporary archive on rename failure', async () => {
+    const occupied = path.join(exportDir, 'existing-directory');
+    fs.mkdirSync(occupied);
+    await assert.rejects(exportInstance({ ...request, targetZipPath: occupied }), { code: /^(EISDIR|EPERM|EACCES|ENOTEMPTY)$/ });
+    assert.ok(fs.statSync(occupied).isDirectory());
+    assert.equal(fs.readdirSync(exportDir).some((file) => file.startsWith('.sc-export-tmp-')), false);
   });
 });

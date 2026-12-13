@@ -182,7 +182,7 @@ export async function getInstanceInfo(
     instanceId: safeInstanceId,
     version,
     path: dir,
-    sizeBytes: await directorySize(dir),
+    sizeBytes: opts.includeSize === false ? 0 : await directorySize(dir),
     createdAt: usage.createdAt || '',
     lastUsedAt: usage.lastUsedAt || '',
     totalUsageMs: usage.totalUsageMs,
