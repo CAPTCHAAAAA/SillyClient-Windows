@@ -153,6 +153,28 @@ export interface ProvisionCallbacks {
   ) => void;
 }
 
+export function pickMeaningfulStartupError(lines: readonly string[]): string {
+  const cleaned = lines
+    .map((line) => line.replace(/\r/g, '').trim())
+    .filter((line) => Boolean(line) && !/^Server exited \(code=/.test(line));
+  if (cleaned.length === 0) return '';
+
+  const isStackFrame = (line: string) =>
+    /^(?:at\s+|file:\/\/|node:|\^+$|Node\.js v\d)/i.test(line)
+    || /^\s*\d+\s*\|/.test(line);
+
+  const isHeadlineError = (line: string) =>
+    /(?:Uncaught exception|Unhandled|Error\b|TypeError|SyntaxError|ReferenceError|RangeError|YAML|ERR_[A-Z0-9_]+|EADDRINUSE|ENOENT|EACCES|EPERM|Cannot find|Failed to)/i.test(line);
+
+  const headline = cleaned.find((line) => !isStackFrame(line) && isHeadlineError(line));
+  if (headline) return headline.slice(0, 200);
+
+  const nonFrame = cleaned.find((line) => !isStackFrame(line));
+  if (nonFrame) return nonFrame.slice(0, 200);
+
+  return cleaned[cleaned.length - 1].slice(0, 200);
+}
+
 export async function executeProvisionWorkflow(
   opts: ProvisionAndStartParams,
   context: OperationContext,
@@ -169,6 +191,7 @@ export async function executeProvisionWorkflow(
     if (!context.signal.aborted) callbacks.notify('progress', { percent: pct, stage: text, ...eventContext });
   };
   let createdThisRun = false;
+  let launchStarted = false;
   let targetServerDir = '';
   let stagingDirectory = '';
   let createdDirectoryIdentity = '';
@@ -330,6 +353,12 @@ export async function executeProvisionWorkflow(
     context.check();
     if (actualPort !== port) log(`端口 ${port} 被占用或保留，本次临时改用 ${actualPort}（已保留实例原端口配置）`);
 
+    // Once we write instance config and hand off to SillyTavern startup, source +
+    // dependencies + presets/extensions are already installed on disk; SillyTavern
+    // itself will legitimately create config.yaml / data/ / compiled assets.
+    // A subsequent startup failure must preserve the installed directory and surface
+    // the real startup error instead of throwing "Installation target contents changed".
+    launchStarted = true;
     if (createdThisRun && !fs.existsSync(path.join(targetServerDir, 'config.yaml'))) {
       writeInstanceConfig(targetServerDir, actualPort, config);
     }
@@ -348,7 +377,7 @@ export async function executeProvisionWorkflow(
       }
       if (level === 'error' && msg && !/^Server exited \(code=/.test(msg)) {
         startupErrorLines.push(msg.trim());
-        if (startupErrorLines.length > 6) startupErrorLines.shift();
+        if (startupErrorLines.length > 24) startupErrorLines.shift();
       }
       log(msg, level);
     };
@@ -373,7 +402,8 @@ export async function executeProvisionWorkflow(
           `Node.js 运行内存不足导致进程退出${codePart}：JavaScript heap out of memory，请前往「管理 → 启动参数」调高「运行内存上限 (MB)」后重试`,
         );
       }
-      const lastErr = startupErrorLines.length > 0 ? `：${startupErrorLines[startupErrorLines.length - 1].slice(0, 200)}` : '';
+      const picked = pickMeaningfulStartupError(startupErrorLines);
+      const lastErr = picked ? `：${picked}` : '';
       throw new Error(`Node.js 进程在启动完成前已退出${codePart}${lastErr}`);
     }
     if (!ready) throw new Error('服务启动超时（180s）');
@@ -393,15 +423,22 @@ export async function executeProvisionWorkflow(
     if (callbacks.getCurrentOperationId() === context.operationId) {
       await callbacks.stopCurrentServerInternal(false);
     }
-    await extensionTransaction?.rollback();
-    companionPresetTransaction?.rollback();
+    if (launchStarted) {
+      // Server already ran against targetServerDir; never let post-launch rollback
+      // throw and mask the actual startup error.
+      try { await extensionTransaction?.rollback(); } catch { log('扩展回滚未完成，已保留现有实例文件', 'info'); }
+      try { await companionPresetTransaction?.rollback(); } catch { log('主题预设回滚未完成，已保留现有实例文件', 'info'); }
+    } else {
+      await extensionTransaction?.rollback();
+      companionPresetTransaction?.rollback();
+    }
     if (temporaryArchive) await fs.promises.rm(temporaryArchive, { force: true });
     if (stagingDirectory) {
       await assertPlainPath(stagingDirectory, true);
       if (proc.activeProcessDirectories().includes(stagingDirectory)) throw new Error('Staging process has not exited');
       await utils.removeDirWithRetries(stagingDirectory);
     }
-    if (createdThisRun && targetServerDir) {
+    if (createdThisRun && targetServerDir && !launchStarted) {
       const stat = await assertPlainPath(targetServerDir, true);
       if (`${stat.dev}:${stat.ino}:${stat.birthtimeMs}` !== createdDirectoryIdentity) {
         throw new Error('Installation target ownership changed; incomplete files preserved');
@@ -414,6 +451,8 @@ export async function executeProvisionWorkflow(
         throw new Error('Installation target contents changed; files were preserved');
       }
       await utils.removeDirWithRetries(targetServerDir);
+    } else if (createdThisRun && targetServerDir && launchStarted) {
+      log('实例文件已安装并保留，可直接重试启动或查看日志排查首次启动异常', 'info');
     }
     if (context.signal.aborted) {
       return { ready: false, cancelled: true };

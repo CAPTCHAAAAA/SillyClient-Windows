@@ -577,10 +577,16 @@ function installGitBridge() {
     return 'const _g = globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__.isomorphicGit; ' + isoNamedExports + ' export default _g;';
   };
 
-  // Prefer main-thread synchronous hooks (Node 22.15+): zero worker thread,
-  // zero cross-thread IPC on ESM startup, and isomorphic-git stays unloaded
-  // until an extension Git action is actually invoked.
-  if (typeof Module.registerHooks === 'function') {
+  // Default to async Module.register() for ESM hooks:
+  // - Avoids Node 22.15–22.19 Module.registerHooks() hard crash
+  //   (ERR_METHOD_NOT_IMPLEMENTED: resolveSync) whenever any plugin/dependency
+  //   registers an async Module.register() loader, and avoids interfering with
+  //   CommonJS require() / native addons (already handled by Module._load above).
+  // - isomorphic-git stays lazily unloaded until an extension Git action runs.
+  // Opt into synchronous hooks explicitly via SILLYCLIENT_GIT_BRIDGE_HOOKS=sync.
+  const hookMode = String(process.env.SILLYCLIENT_GIT_BRIDGE_HOOKS || 'async').toLowerCase();
+  const preferSyncHooks = hookMode === 'sync' && typeof Module.registerHooks === 'function';
+  if (preferSyncHooks || (typeof Module.register !== 'function' && typeof Module.registerHooks === 'function')) {
     Module.registerHooks({
       resolve(specifier, context, nextResolve) {
         if (specifier === 'simple-git' || specifier === 'simple-git/promise') {
@@ -663,7 +669,7 @@ function installGitBridge() {
           };
         }
         if (url === 'sillyclient://isomorphic-git-fallback.mjs') {
-          const req = createRequire(import.meta.url);
+          const req = createRequire(ISO_GIT_PATH);
           const iso = req(ISO_GIT_PATH);
           const isoNamed = Object.keys(iso)
             .filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) && k !== 'default')

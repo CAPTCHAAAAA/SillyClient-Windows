@@ -110,6 +110,26 @@ export function buildEnv(extra?: Record<string, string>): Record<string, string>
   return env;
 }
 
+export function summarizeNpmError(stderr: string, exitCode: number | null): string {
+  const lines = (stderr || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .filter((line) => !/^npm (?:ERR!|error)\s*(?:A complete log of this run|Log files were not written|-{2,}|$)/i.test(line))
+    .filter((line) => !/^npm (?:ERR!|error)\s+[A-Za-z]:\\/.test(line))
+    .filter((line) => !/^npm (?:warn|notice|http|info)\b/i.test(line));
+
+  const codeLine = lines.find((line) => /^npm (?:ERR!|error)\s+code\s+/i.test(line));
+  const detailLine = lines.find((line) =>
+    /^npm (?:ERR!|error)\s+(?!code\s+|syscall\s+|errno\s+|path\s+|dest\s+)/i.test(line)
+  ) || lines.find((line) => /^npm (?:ERR!|error)\s+(?:syscall|errno)\s+/i.test(line));
+
+  const picked = [codeLine, detailLine].filter((v): v is string => Boolean(v));
+  if (picked.length > 0) return picked.join(' | ').slice(0, 180);
+  if (lines.length > 0) return lines[lines.length - 1].slice(0, 180);
+  return `exit ${exitCode ?? 'unknown'}`;
+}
+
 export async function runNpmInstall(
   cwd: string,
   onLog: (msg: string, level?: string) => void,
@@ -175,7 +195,7 @@ export async function runNpmInstall(
           onLog('npm install completed', 'success');
           return;
         }
-        lastErrorSummary = result.stderr ? result.stderr.slice(-300).trim() : `exit ${result.code}`;
+        lastErrorSummary = summarizeNpmError(result.stderr || '', result.code);
         onLog(`npm install exited (${result.code})`, 'error');
         if (result.stderr) onLog(result.stderr.slice(-500), 'error');
         // 非网络型本地错误（磁盘满/权限/完整性）直接停止，避免盲切源

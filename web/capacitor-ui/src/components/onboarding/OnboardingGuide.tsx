@@ -8,8 +8,8 @@ import {
 } from "react";
 import { getGuideSteps, type GuidePlatform, type GuideStep } from "./guide-content";
 import { completeOnboardingOperation, notifyOnboardingStarted } from "./onboarding-runtime";
-import { sameGeometry, useOnboardingTarget, type TargetGeometry } from "./useOnboardingTarget";
 import { getCalloutPosition, getViewportBounds } from "./onboarding-viewport";
+import { useOnboardingTarget, type TargetGeometry } from "./useOnboardingTarget";
 import "./OnboardingGuide.css";
 import { SurfaceBackdrop } from "../common/SurfaceBackdrop";
 
@@ -75,18 +75,17 @@ export default function OnboardingGuide({
   prepareStepRef.current = onStepChange;
 
   const targetStep = steps[targetIndex];
-  const currentIndex = presentation?.index ?? targetIndex;
+  const currentIndex = presentation?.index ?? 0;
   const step = steps[currentIndex];
   const transitioning = !presentation || targetIndex !== currentIndex;
   const targetGeometry = presentation?.geometry ?? null;
   const {
     targetRef: targetElementRef,
     targetGeometry: measuredGeometry,
-    viewportBounds,
     tracking,
     ready,
   } = useOnboardingTarget(targetStep.target, targetStep.id);
-  const inputReady = !transitioning && ready && !tracking && settledStepId === step.id;
+  const inputReady = !transitioning && ready && settledStepId === step.id;
 
   useEffect(() => {
     if (!inputReady || startedRef.current) return;
@@ -94,8 +93,21 @@ export default function OnboardingGuide({
     notifyOnboardingStarted();
   }, [inputReady]);
 
+  // iOS WKWebView may throttle rAF/animation settle while the sandbox iframe is
+  // mounted at opacity: 0; notify started once after a short fallback delay so
+  // the host never stalls indefinitely at "waiting-started" (#39).
+  useEffect(() => {
+    if (startedRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (startedRef.current) return;
+      startedRef.current = true;
+      notifyOnboardingStarted();
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   useLayoutEffect(() => {
-    if (!presentation || transitioning || !ready || tracking) {
+    if (!presentation || !ready || tracking || transitioning) {
       setSettledStepId((current) => current === step.id ? null : current);
       return;
     }
@@ -122,45 +134,22 @@ export default function OnboardingGuide({
   }, [targetStep]);
 
   useLayoutEffect(() => {
-    pointerSessionRef.current = null;
-    if (dropTimerRef.current !== null) {
-      window.clearTimeout(dropTimerRef.current);
-      dropTimerRef.current = null;
-    }
-    setSettledStepId(null);
-  }, [targetIndex]);
-
-  useLayoutEffect(() => {
-    if (!measuredGeometry) {
-      const session = pointerSessionRef.current;
-      if (session && (
-        session.stepId !== targetStep.id
-        || session.target !== targetElementRef.current
-        || !session.target.isConnected
-      )) {
-        session.cancelled = true;
-      }
-      setSettledStepId((current) => current === targetStep.id ? null : current);
-      return;
-    }
-    if (transitioning && !ready) return;
+    if (!measuredGeometry || (transitioning && !ready)) return;
     currentIndexRef.current = targetIndex;
     if (transitioning) pendingAdvanceRef.current = false;
     setPresentation((previous) =>
-      previous?.index === targetIndex && sameGeometry(previous.geometry, measuredGeometry)
+      previous?.index === targetIndex && previous.geometry === measuredGeometry
         ? previous
         : { index: targetIndex, geometry: measuredGeometry },
     );
-  }, [measuredGeometry, presentation?.index, ready, targetIndex, targetElementRef, targetStep.id, transitioning]);
+  }, [measuredGeometry, ready, targetIndex, transitioning]);
 
   useLayoutEffect(() => {
     const callout = calloutRef.current;
     if (!callout) return;
     const measure = () => {
-      const height = Math.round(callout.getBoundingClientRect().height);
-      if (height > 0) {
-        setCalloutHeight((current) => Math.abs(current - height) > 1 ? height : current);
-      }
+      const height = callout.getBoundingClientRect().height;
+      setCalloutHeight((current) => Math.abs(current - height) < 0.5 ? current : height);
     };
     const observer = typeof ResizeObserver === "undefined"
       ? null
@@ -206,16 +195,6 @@ export default function OnboardingGuide({
     });
   }, [advance]);
 
-  const hasPendingCardMotion = () => document.querySelector(
-    [
-      '[data-reordering="true"]',
-      '[data-dropping="true"]',
-      '[data-reorder-committing="true"]',
-      '[data-carousel-committing="true"]',
-      '[data-carousel-click-blocked="true"]',
-    ].join(", "),
-  );
-
   useEffect(() => {
     const previousDocumentOverflow = document.documentElement.style.overflow;
     const previousBodyOverflow = document.body.style.overflow;
@@ -234,28 +213,6 @@ export default function OnboardingGuide({
   }, []);
 
   useEffect(() => {
-    const getValidSession = () => {
-      const session = pointerSessionRef.current;
-      if (!session || session.cancelled) return null;
-      if (
-        closingRef.current
-        || pendingAdvanceRef.current
-        || session.stepId !== step.id
-        || session.stepId !== targetStep.id
-        || session.target !== targetElementRef.current
-        || !session.target.isConnected
-      ) {
-        session.cancelled = true;
-        return null;
-      }
-      return session;
-    };
-
-    const isSessionTarget = (eventTarget: EventTarget | null, session: PointerSession) => {
-      const element = getEventElement(eventTarget);
-      return Boolean(element && (element === session.target || session.target.contains(element)));
-    };
-
     const isAllowedTarget = (eventTarget: EventTarget | null) => {
       const element = getEventElement(eventTarget);
       if (!element) return false;
@@ -306,7 +263,7 @@ export default function OnboardingGuide({
     };
 
     const handlePointerMove = (event: PointerEvent) => {
-      const session = getValidSession();
+      const session = pointerSessionRef.current;
       if (session?.pointerId === event.pointerId && !session.released) {
         if (session.target.matches('[data-reordering="true"]')) session.activated = true;
         if (Math.hypot(
@@ -326,7 +283,7 @@ export default function OnboardingGuide({
     };
 
     const handlePointerUp = (event: PointerEvent) => {
-      const session = getValidSession();
+      const session = pointerSessionRef.current;
       if (session?.pointerId === event.pointerId && !session.released) {
         session.released = true;
         session.moved ||= Math.hypot(event.clientX - session.startX, event.clientY - session.startY) > 7;
@@ -340,10 +297,9 @@ export default function OnboardingGuide({
           && (step.id !== "card-reorder" || session.activated)
         ) {
           if (step.id === "card-reorder") {
-            const startedAt = performance.now();
             const waitForDrop = () => {
               if (closingRef.current) return;
-              if (hasPendingCardMotion() && performance.now() - startedAt < 5000) {
+              if (document.querySelector('[data-reordering="true"], [data-carousel-committing="true"], [data-carousel-click-blocked="true"]')) {
                 dropTimerRef.current = window.setTimeout(waitForDrop, 32);
               } else {
                 scheduleAdvance();
@@ -354,10 +310,9 @@ export default function OnboardingGuide({
             scheduleAdvance();
           }
         } else if (session.moved && session.target.matches("[data-instance-id], [data-create-card]")) {
-          const startedAt = performance.now();
           const restoreTarget = () => {
             if (closingRef.current || currentIndexRef.current !== currentIndex) return;
-            if (hasPendingCardMotion() && performance.now() - startedAt < 5000) {
+            if (document.querySelector('[data-reordering="true"], [data-carousel-committing="true"], [data-carousel-click-blocked="true"]')) {
               dropTimerRef.current = window.setTimeout(restoreTarget, 32);
             } else {
               prepareStepRef.current(step);
@@ -384,18 +339,12 @@ export default function OnboardingGuide({
     };
 
     const handleClick = (event: MouseEvent) => {
-      const session = getValidSession();
-      const completedSessionClick = Boolean(
-        event.detail !== 0
-        && session?.released
-        && !session.moved
-        && isSessionTarget(event.target, session),
-      );
-      if (!isAllowedTarget(event.target) && !completedSessionClick) {
+      if (!isAllowedTarget(event.target)) {
         blockEvent(event);
         return;
       }
       if (getEventElement(event.target)?.closest(".sc-onboarding-skip")) return;
+      const session = pointerSessionRef.current;
       pointerSessionRef.current = null;
       if (
         step.interaction === "drag"
@@ -424,18 +373,14 @@ export default function OnboardingGuide({
         blockEvent(event);
         return;
       }
-      const session = getValidSession();
-      if (session && isSessionTarget(event.target, session)) {
-        if (step.interaction === "drag") event.preventDefault();
-        return;
-      }
+      const session = pointerSessionRef.current;
+      if (session?.stepId === step.id && step.interaction === "drag") event.preventDefault();
+      if (event.type !== "touchstart" && session && !session.released && !session.cancelled) return;
       if (!isAllowedTarget(event.target)) blockEvent(event);
     };
 
     const handleMouseDown = (event: MouseEvent) => {
-      const session = getValidSession();
-      const sessionTarget = session && !session.moved && isSessionTarget(event.target, session);
-      if (event.button !== 0 || (!isAllowedTarget(event.target) && !sessionTarget)) blockEvent(event);
+      if (event.button !== 0 || !isAllowedTarget(event.target)) blockEvent(event);
     };
 
     const handleContextMenu = (event: MouseEvent) => {
@@ -489,7 +434,7 @@ export default function OnboardingGuide({
       window.removeEventListener("blur", cancelPointerSession);
       document.removeEventListener("visibilitychange", cancelPointerSession);
     };
-  }, [currentIndex, inputReady, requestClose, scheduleAdvance, step, targetElementRef, targetStep.id]);
+  }, [currentIndex, inputReady, requestClose, scheduleAdvance, step, targetElementRef]);
 
   if (!step) return null;
 
@@ -504,62 +449,32 @@ export default function OnboardingGuide({
     : undefined;
 
   const calloutPosition = targetGeometry
-    ? getCalloutPosition(
-      targetGeometry,
-      CALLOUT_WIDTH,
-      calloutHeight,
-      viewportBounds ?? getViewportBounds(window.visualViewport, window.innerWidth, window.innerHeight),
-      TARGET_GAP,
-    )
+    ? (() => {
+      const viewport = getViewportBounds(
+        window.visualViewport,
+        window.innerWidth,
+        window.innerHeight,
+      );
+      return getCalloutPosition(
+        targetGeometry,
+        CALLOUT_WIDTH,
+        calloutHeight,
+        viewport,
+        TARGET_GAP,
+      );
+    })()
     : null;
 
   return (
     <div
       data-onboarding-step={step.id}
       data-onboarding-pending={!inputReady ? targetStep.id : undefined}
-      className={`sc-onboarding ${isLight ? "is-light" : "is-dark"}${tracking && !transitioning && step.interaction === "drag" ? " is-tracking" : ""}${closing ? " is-closing" : ""}`}
+      className={`sc-onboarding ${isLight ? "is-light" : "is-dark"}${tracking && !transitioning ? " is-tracking" : ""}${closing ? " is-closing" : ""}`}
       role="dialog"
       aria-modal="true"
       aria-label="使用引导"
       aria-busy={!inputReady}
     >
-      <svg
-        className={`sc-onboarding-backdrop${targetGeometry ? "" : " is-hidden"}`}
-        aria-hidden="true"
-      >
-        <defs>
-          <mask id="sc-spotlight-mask">
-            <rect width="100%" height="100%" fill="#ffffff" />
-            {targetGeometry && (
-              <rect
-                className="sc-onboarding-mask-hole"
-                x={targetGeometry.left}
-                y={targetGeometry.top}
-                width={targetGeometry.width}
-                height={targetGeometry.height}
-                rx={targetGeometry.radius}
-                ry={targetGeometry.radius}
-                style={{
-                  x: `${targetGeometry.left}px`,
-                  y: `${targetGeometry.top}px`,
-                  width: `${targetGeometry.width}px`,
-                  height: `${targetGeometry.height}px`,
-                  rx: `${targetGeometry.radius}px`,
-                  ry: `${targetGeometry.radius}px`,
-                }}
-                fill="#000000"
-              />
-            )}
-          </mask>
-        </defs>
-        <rect
-          width="100%"
-          height="100%"
-          fill="var(--spotlight-shade)"
-          mask="url(#sc-spotlight-mask)"
-        />
-      </svg>
-
       <div
         ref={ringRef}
         className={`sc-onboarding-ring${targetGeometry ? "" : " is-hidden"}`}

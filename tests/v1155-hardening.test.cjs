@@ -119,3 +119,164 @@ test('git-bridge-preload.cjs does not eagerly load isomorphic-git at server cold
   );
   assert.deepEqual(JSON.parse(out.trim()), { loaded: 0 });
 });
+
+test('git-bridge-preload.cjs coexists with third-party async Module.register() hooks on Node 22.16+', () => {
+  const preload = path.join(ROOT, 'resources', 'git-bridge', 'git-bridge-preload.cjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-git-bridge-mix-'));
+  try {
+    const loaderPath = path.join(tmpDir, 'third-party-loader.mjs');
+    const samplePath = path.join(tmpDir, 'sample.mjs');
+    fs.writeFileSync(
+      loaderPath,
+      'export async function resolve(s, c, n) { return n(s, c); }\nexport async function load(u, c, n) { return n(u, c); }\n',
+    );
+    fs.writeFileSync(samplePath, 'export const ok = "coexist";\n');
+    const loaderUrl = require('node:url').pathToFileURL(loaderPath).href;
+    const sampleUrl = require('node:url').pathToFileURL(samplePath).href;
+    const out = execFileSync(
+      process.execPath,
+      [
+        '--require',
+        preload,
+        '--input-type=module',
+        '-e',
+        `
+        import simpleGit, { CheckRepoActions } from 'simple-git';
+        import http from 'isomorphic-git/http/node';
+        import { register } from 'node:module';
+        register(${JSON.stringify(loaderUrl)});
+        const m = await import(${JSON.stringify(sampleUrl)});
+        console.log(JSON.stringify({ sg: typeof simpleGit, root: CheckRepoActions.IS_REPO_ROOT, http: typeof http.request, ok: m.ok }));
+        `,
+      ],
+      { encoding: 'utf8', env: { ...process.env, SILLYCLIENT_GIT_BRIDGE_DIR: path.dirname(preload) } },
+    );
+    assert.deepEqual(JSON.parse(out.trim()), { sg: 'function', root: 'root', http: 'function', ok: 'coexist' });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('pickMeaningfulStartupError extracts real headline error instead of trailing stack frame (#33/#35)', () => {
+  const workflow = loadTsModule('src/provision-workflow.ts', {
+    electron: { app: { getPath: () => os.tmpdir() }, net: {} },
+    './runtime/paths': {},
+    './runtime/utils': {},
+    './runtime/process': {},
+    './runtime/operations': {},
+    './runtime/cleanup': {},
+    './runtime/instance-store': {},
+    './runtime/instance-config': {},
+    './runtime/migration': {},
+    './runtime/preinstalled-extensions': {},
+    './runtime/companion-presets': {},
+    './runtime/storage-service': {},
+  });
+  const picked = workflow.pickMeaningfulStartupError([
+    'Uncaught exception: Error: listen EACCES: permission denied 127.0.0.1:8000',
+    '    at Server.setupListenHandle [as _listen2] (node:net:1908:16)',
+    '    at async file:///C:/Users/demo/SillyTavern/server.js:12:1',
+  ]);
+  assert.match(picked, /listen EACCES/);
+  assert.ok(!picked.startsWith('at async'));
+});
+
+test('summarizeNpmError skips trailing debug log boilerplate and retains real error code (#47)', () => {
+  const proc = loadTsModule('src/runtime/process.ts', {
+    './paths': { getNodeExe: () => process.execPath, getNpmCli: () => '', logsDir: os.tmpdir() },
+    './process-supervisor': { ProcessSupervisor: class {} },
+    './operations': { checkSignal: () => {}, delay: async () => {}, OperationCancelledError: Error },
+    './logs': { createLineSink: () => ({ write() {}, end() {} }), RotatingLog: class {} },
+  });
+  const summary = proc.summarizeNpmError(
+    [
+      'npm error code ECONNRESET',
+      'npm error syscall read',
+      'npm error errno ECONNRESET',
+      'npm error network request to https://registry.npmjs.org/foo failed, reason: read ECONNRESET',
+      'npm error A complete log of this run can be found in: C:\\Users\\demo\\npm-cache\\_logs\\debug.log',
+    ].join('\n'),
+    1,
+  );
+  assert.match(summary, /code ECONNRESET/);
+  assert.ok(!summary.includes('A complete log of this run'));
+});
+
+test('fresh install startup failure preserves installed files and returns real startup error (#48/#34)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-fresh-fail-'));
+  try {
+    const serverDir = path.join(tmpDir, 'inst1');
+    const archivePath = path.join(tmpDir, 'source.zip');
+    fs.writeFileSync(archivePath, 'zip');
+    const notifications = [];
+    const workflow = loadTsModule('src/provision-workflow.ts', {
+      electron: { app: { getPath: () => os.tmpdir() }, net: {} },
+      './runtime/paths': {
+        ensureDirs: () => {},
+        tmpDir,
+        normalizeInstanceId: (id) => id,
+        serverDirFor: () => serverDir,
+      },
+      './runtime/utils': {
+        unzipToDir: async (_src, dest) => {
+          fs.writeFileSync(path.join(dest, 'server.js'), '// server');
+          fs.writeFileSync(path.join(dest, 'package.json'), '{"name":"st","version":"1.19.1"}');
+          fs.mkdirSync(path.join(dest, 'node_modules'), { recursive: true });
+        },
+        mkdirWithRetries: async (d, opts) => { fs.mkdirSync(d, { recursive: Boolean(opts?.recursive) }); },
+        renameWithRetries: async (a, b) => { fs.renameSync(a, b); },
+        removeDirWithRetries: async (d) => { fs.rmSync(d, { recursive: true, force: true }); },
+        writeText: (p, text) => { fs.writeFileSync(p, text); },
+        downloadFile: async () => {},
+      },
+      './runtime/process': {
+        runNpmInstall: async () => {},
+        startServer: (dir, _id, _port, onLog, onExit) => {
+          // Simulate SillyTavern creating runtime files then crashing with code=0
+          fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+          fs.writeFileSync(path.join(dir, 'data', 'settings.json'), '{}');
+          onLog('Uncaught exception: Error: synthetic startup failure', 'error');
+          onLog('    at async file:///C:/demo/server.js:1:1', 'error');
+          onExit(0);
+        },
+        isServerRunning: () => false,
+        activeProcessDirectories: () => [],
+      },
+      './runtime/operations': { checkSignal: () => {}, delay: async () => {} },
+      './runtime/cleanup': { assertPlainPath: async (p) => fs.lstatSync(p) },
+      './runtime/instance-store': {
+        listInstanceRecords: () => [],
+        getInstanceRecord: () => undefined,
+        resolveExistingInstanceDirectory: () => serverDir,
+      },
+      './runtime/instance-config': {
+        writeInstanceConfig: (dir) => { fs.writeFileSync(path.join(dir, 'config.yaml'), 'port: 8000\n'); },
+      },
+      './runtime/migration': {
+        directoryContentIdentity: async () => 'initial-identity',
+      },
+      './runtime/preinstalled-extensions': {},
+      './runtime/companion-presets': {},
+      './runtime/storage-service': { invalidateDirectorySize: () => {} },
+    });
+    const res = await workflow.executeProvisionWorkflow(
+      { instanceId: 'inst1', port: 8000, localZipPath: archivePath, installPath: serverDir, installPathMode: 'exact' },
+      { instanceId: 'inst1', operationId: 'op-1', signal: new AbortController().signal, check: () => {} },
+      {
+        notify: (type, payload) => notifications.push({ type, payload }),
+        getCurrentOperationId: () => 'op-1',
+        stopCurrentServerInternal: async () => {},
+        onServerStarted: () => {},
+        onServerExited: () => {},
+        onServerReady: () => {},
+      },
+    );
+    assert.equal(res.ready, false);
+    assert.match(res.error || '', /synthetic startup failure/);
+    assert.ok(!(res.error || '').includes('contents changed'));
+    assert.ok(fs.existsSync(path.join(serverDir, 'server.js')));
+    assert.ok(fs.existsSync(path.join(serverDir, 'config.yaml')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
