@@ -1958,7 +1958,7 @@ function companionFixture(t, config = { dataRoot: './data' }, fsOverride) {
     },
     ...(fsOverride ? { 'node:fs': fsOverride } : {}),
   })('src/runtime/companion-presets.ts');
-  const request = { bundleId: 'sc-bordeaux', revision: 3 };
+  const request = { bundleId: 'sc-bordeaux', revision: 5 };
   const presetRoot = path.join(project, 'resources', 'companion-presets');
   const install = () => service.installCompanionPreset(server, request, presetRoot);
   return { root, server, paths, queries, service, request, presetRoot, install };
@@ -1988,7 +1988,7 @@ test('companion preset applies real resources to default data and restores only 
   assert.ok(!fs.existsSync(wallpaper));
 });
 
-test('companion preset verifies revision 3 asset bytes before touching an instance', async (t) => {
+test('companion preset verifies revision 5 asset bytes before touching an instance', async (t) => {
   const setup = companionFixture(t);
   await assert.rejects(setup.service.installCompanionPreset(setup.server, {
     bundleId: 'sc-bordeaux', revision: 1,
@@ -2039,7 +2039,7 @@ test('already applied companion preset is a true no-op even with a later custom 
   const marker = path.join(setup.server, '.sillyclient', 'companion-presets', 'sc-bordeaux.json');
   fs.mkdirSync(path.dirname(marker), { recursive: true });
   const original = JSON.stringify({
-    bundleId: 'sc-bordeaux', revision: 3,
+    bundleId: 'sc-bordeaux', revision: 5,
     themeSha256: manifest.theme.sha256, wallpaperSha256: manifest.wallpaper.sha256,
   });
   fs.writeFileSync(marker, original);

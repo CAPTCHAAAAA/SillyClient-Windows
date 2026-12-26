@@ -36,8 +36,9 @@ interface PresetManifest {
 }
 
 const BUNDLE_ID = 'sc-bordeaux';
-const REVISION = 3;
-const THEME_HASH = '8253F83DA43971F489A48CDD94F1050A3DD3BABDA0772C1AA5D85300029544F2';
+const REVISION = 5;
+const MIN_UPGRADE_REVISION = 3;
+const THEME_HASH = '8CD2106FB4CDB4083BDE12747B3E9EDDC6995F4EB68F02CF46B044C5E2765FD4';
 const WALLPAPER_HASH = '7B17E76B5F726B33D36B04C79DAE40DF5E47CF35835C79C273AF10DBEA07FD1A';
 const THEME_TARGET = 'data/default-user/themes/SC Bordeaux.json';
 const WALLPAPER_TARGET = 'data/default-user/backgrounds/sillyclient-bg-8k.jpg';
@@ -114,7 +115,12 @@ function restoreFile(filePath: string, previous: Buffer | null): void {
 }
 
 function validateManifest(manifest: PresetManifest, request: CompanionPresetRequest): void {
-  if (request.bundleId !== BUNDLE_ID || request.revision !== REVISION) {
+  if (
+    request.bundleId !== BUNDLE_ID
+    || !Number.isInteger(request.revision)
+    || request.revision < MIN_UPGRADE_REVISION
+    || request.revision > REVISION
+  ) {
     throw new Error('不支持的主题预设版本');
   }
   if (
@@ -194,18 +200,30 @@ export async function installCompanionPreset(
   const powerUser = settings.power_user && typeof settings.power_user === 'object' && !Array.isArray(settings.power_user)
     ? settings.power_user as Record<string, unknown>
     : {};
-  for (const [key, value] of Object.entries(themeSettings)) {
-    if (key !== 'name' && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
-      powerUser[key] = value;
+  const isFirstInstall = !fs.existsSync(settingsPath);
+  const currentTheme = typeof powerUser.theme === 'string' ? powerUser.theme.trim() : '';
+  const isUsingScBordeaux = isFirstInstall
+    || !currentTheme
+    || currentTheme.toLowerCase() === manifest.settings.themeName.toLowerCase()
+    || currentTheme.toLowerCase() === 'default';
+  if (isUsingScBordeaux) {
+    for (const [key, value] of Object.entries(themeSettings)) {
+      if (key !== 'name' && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+        powerUser[key] = value;
+      }
     }
+    powerUser.theme = manifest.settings.themeName;
+    powerUser.theme_fallback = manifest.settings.themeName;
+    settings.power_user = powerUser;
   }
-  powerUser.theme = manifest.settings.themeName;
-  powerUser.theme_fallback = manifest.settings.themeName;
-  settings.power_user = powerUser;
   const currentBackground = settings.background && typeof settings.background === 'object' && !Array.isArray(settings.background)
     ? settings.background as Record<string, unknown>
     : {};
-  settings.background = { ...currentBackground, ...manifest.settings.background };
+  const currentBgName = typeof currentBackground.name === 'string' ? currentBackground.name.trim() : '';
+  const isUsingDefaultBackground = isFirstInstall || !currentBgName || currentBgName === 'sillyclient-bg-8k.jpg';
+  if (isUsingDefaultBackground) {
+    settings.background = { ...currentBackground, ...manifest.settings.background };
+  }
 
   const themeTarget = resolveInside(serverDir, manifest.theme.target);
   const wallpaperTarget = resolveInside(serverDir, manifest.wallpaper.target);
@@ -269,4 +287,16 @@ export async function installCompanionPreset(
     commit() { active = false; },
     rollback,
   };
+}
+
+export async function upgradeCompanionPresetIfPresent(
+  serverDir: string,
+  presetRoot = bundledPresetRoot(),
+  options: { signal?: AbortSignal } = {},
+): Promise<boolean> {
+  const markerPath = path.join(serverDir, '.sillyclient', 'companion-presets', `${BUNDLE_ID}.json`);
+  if (!fs.existsSync(markerPath)) return false;
+  const tx = await installCompanionPreset(serverDir, { bundleId: BUNDLE_ID, revision: REVISION }, presetRoot, options);
+  tx.commit();
+  return tx.applied;
 }

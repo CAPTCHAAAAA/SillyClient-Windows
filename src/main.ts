@@ -493,6 +493,7 @@ async function enterImmersive(url: unknown, instanceId?: unknown): Promise<void>
 
   win.webContents.on('did-finish-load', () => {
     if (tavernWindow !== win || win.isDestroyed()) return;
+    installTavernPerfOverlay(win).catch(() => {});
     startTopColorPoll();
   });
 
@@ -588,19 +589,159 @@ function getStatus(): GetStatusResult {
 }
 
 // ---------------------------------------------------------------------------
-// Top color sampling (simplified for Windows)
+// Tavern renderer perf overlay (aligned with Android sc-render-engine v0.2.6)
+// ---------------------------------------------------------------------------
+
+const TAVERN_PERF_CSS = `
+#chat { overscroll-behavior: contain; contain: layout style; isolation: isolate; }
+#chat .mes { contain: layout style !important; }
+#chat .mes:not(:nth-last-child(-n+15)) { content-visibility: auto; contain-intrinsic-size: auto 180px; }
+.drawer-content { contain: layout style; }
+.drawer-content .inline-drawer { content-visibility: auto; contain-intrinsic-size: auto 44px; contain: layout style; }
+.world_entry { content-visibility: auto; contain-intrinsic-size: auto 84px; contain: layout style; }
+.extension_block, .regex-script-label { content-visibility: auto; contain-intrinsic-size: auto 48px; contain: layout style; }
+.character_select { content-visibility: auto; contain-intrinsic-size: auto 72px; }
+body.sc-drawer-open #chat,
+body.sc-drawer-animating #chat,
+body.sc-drawer-animating .drawer-content.openDrawer {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+`;
+
+const TAVERN_DRAWER_WAAPI_SCRIPT = `
+(function() {
+  if (window.__scWinPerfInstalled) return;
+  window.__scWinPerfInstalled = true;
+  var drawerAnimations = new Map();
+  var stateFrame = null;
+  function syncDrawerOpen() {
+    if (!document.body) return;
+    var hasOpen = !!(
+      document.querySelector('.drawer-content.openDrawer') ||
+      document.querySelector('.popup[open], .popup[opening]')
+    );
+    document.body.classList.toggle('sc-drawer-open', hasOpen);
+  }
+  function scheduleSync() {
+    if (stateFrame !== null) return;
+    stateFrame = requestAnimationFrame(function() {
+      stateFrame = null;
+      syncDrawerOpen();
+    });
+  }
+  function syncAnimating() {
+    if (!document.body) return;
+    var active = false;
+    drawerAnimations.forEach(function(entry) { if (entry.isMainDrawer) active = true; });
+    document.body.classList.toggle('sc-drawer-animating', active);
+  }
+  function settle(entry) {
+    entry.animation.onfinish = null;
+    try { entry.complete(); } finally {
+      entry.animation.cancel();
+      if (drawerAnimations.get(entry.element) === entry) drawerAnimations.delete(entry.element);
+      syncAnimating();
+    }
+  }
+  document.addEventListener('click', function(e) {
+    var t = e.target;
+    if (t instanceof Element && t.closest('.drawer-toggle, .drawer-icon, .drawer-close, .popup, .menu_button')) {
+      scheduleSync();
+    }
+  }, { passive: true, capture: true });
+  syncDrawerOpen();
+  var jq = window.jQuery;
+  if (!jq || !jq.fn || window.__scSlideTogglePatched) return;
+  window.__scSlideTogglePatched = true;
+  var origToggle = jq.fn.slideToggle;
+  var origDown = jq.fn.slideDown;
+  var origUp = jq.fn.slideUp;
+  var selector = '.inline-drawer-content, .drawer-content, .userSettingsInnerExpandable';
+  var isHidden = function(el) { return el.style.display === 'none' || window.getComputedStyle(el).display === 'none'; };
+  var fastAnimate = function(el, toOpen, cb) {
+    var prev = drawerAnimations.get(el);
+    if (prev) settle(prev);
+    var isMainDrawer = !!(el.classList && el.classList.contains('drawer-content'));
+    var done = false;
+    var complete = function() {
+      if (done) return;
+      done = true;
+      if (!toOpen) el.style.display = 'none';
+      if (typeof cb === 'function') cb.call(el);
+      if (isMainDrawer) scheduleSync();
+    };
+    if (toOpen) el.style.display = 'block';
+    if (isMainDrawer) scheduleSync();
+    try {
+      if (el.animate) {
+        var anim = el.animate(toOpen
+          ? [{ opacity: 0.72, transform: 'translate3d(0, -6px, 0)' }, { opacity: 1, transform: 'translate3d(0, 0, 0)' }]
+          : [{ opacity: 1, transform: 'translate3d(0, 0, 0)' }, { opacity: 0.72, transform: 'translate3d(0, -6px, 0)' }],
+          { duration: toOpen ? 90 : 70, easing: toOpen ? 'cubic-bezier(0.12, 0.98, 0.24, 1)' : 'cubic-bezier(0.4, 0, 1, 1)', fill: 'none' }
+        );
+        var entry = { element: el, animation: anim, complete: complete, isMainDrawer: isMainDrawer };
+        drawerAnimations.set(el, entry);
+        syncAnimating();
+        anim.onfinish = function() {
+          if (drawerAnimations.get(el) === entry) drawerAnimations.delete(el);
+          syncAnimating();
+          complete();
+        };
+        if (toOpen) complete();
+        return;
+      }
+    } catch (_) {}
+    complete();
+  };
+  var wrap = function(orig, mode) {
+    return function(duration, easing, callback) {
+      var cb = typeof duration === 'function' ? duration : (typeof easing === 'function' ? easing : callback);
+      var handled = false;
+      this.each(function() {
+        if (this instanceof Element && this.matches(selector)) {
+          handled = true;
+          var toOpen = mode === 'toggle' ? isHidden(this) : mode === 'down';
+          fastAnimate(this, toOpen, cb);
+        }
+      });
+      return handled ? this : orig.apply(this, arguments);
+    };
+  };
+  jq.fn.slideToggle = wrap(origToggle, 'toggle');
+  jq.fn.slideDown = wrap(origDown, 'down');
+  jq.fn.slideUp = wrap(origUp, 'up');
+})();
+`;
+
+async function installTavernPerfOverlay(win: BrowserWindow): Promise<void> {
+  if (win.isDestroyed()) return;
+  await win.webContents.insertCSS(TAVERN_PERF_CSS);
+  await win.webContents.executeJavaScript(TAVERN_DRAWER_WAAPI_SCRIPT, true);
+}
+
+// ---------------------------------------------------------------------------
+// Top color sampling (10s fast warmup aligned with Android/iOS, then steady poll)
 // ---------------------------------------------------------------------------
 
 function startTopColorPoll(): void {
   stopTopColorPoll();
-  topColorTimer = setInterval(() => {
+  const warmupUntil = Date.now() + 10_000;
+  const tick = () => {
+    if (!tavernWindow || tavernWindow.isDestroyed()) {
+      stopTopColorPoll();
+      return;
+    }
     sampleTopColor().catch(() => {});
-  }, 1500);
+    const nextDelay = Date.now() < warmupUntil ? 500 : 1500;
+    topColorTimer = setTimeout(tick, nextDelay);
+  };
+  topColorTimer = setTimeout(tick, 350);
 }
 
 function stopTopColorPoll(): void {
   if (topColorTimer) {
-    clearInterval(topColorTimer);
+    clearTimeout(topColorTimer);
     topColorTimer = null;
   }
 }

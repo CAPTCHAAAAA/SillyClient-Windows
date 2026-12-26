@@ -280,3 +280,62 @@ test('fresh install startup failure preserves installed files and returns real s
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('SC Bordeaux rev-3 to rev-5 in-place upgrade updates theme file without overwriting custom user theme or background', async () => {
+  const crypto = require('node:crypto');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-bordeaux-upgrade-'));
+  try {
+    const serverDir = path.join(tmpDir, 'inst');
+    const dataDefault = path.join(serverDir, 'data', 'default-user');
+    fs.mkdirSync(path.join(dataDefault, 'themes'), { recursive: true });
+    fs.mkdirSync(path.join(dataDefault, 'backgrounds'), { recursive: true });
+    fs.mkdirSync(path.join(serverDir, '.sillyclient', 'companion-presets'), { recursive: true });
+    fs.writeFileSync(path.join(serverDir, 'config.yaml'), 'port: 8000\ndataRoot: ./data\n');
+    fs.writeFileSync(path.join(dataDefault, 'themes', 'SC Bordeaux.json'), '{"name":"SC Bordeaux","old":true}\n');
+    fs.writeFileSync(
+      path.join(dataDefault, 'settings.json'),
+      JSON.stringify({
+        power_user: { theme: 'My Custom Theme', main_text_color: '#112233' },
+        background: { name: 'my-wallpaper.png', fitting: 'cover' },
+      }, null, 2),
+    );
+    fs.writeFileSync(
+      path.join(serverDir, '.sillyclient', 'companion-presets', 'sc-bordeaux.json'),
+      JSON.stringify({
+        schema: 'sillyclient.companion-preset-applied',
+        version: 1,
+        bundleId: 'sc-bordeaux',
+        revision: 3,
+        themeSha256: '8253F83DA43971F489A48CDD94F1050A3DD3BABDA0772C1AA5D85300029544F2',
+        wallpaperSha256: '7B17E76B5F726B33D36B04C79DAE40DF5E47CF35835C79C273AF10DBEA07FD1A',
+      }, null, 2),
+    );
+
+    const presets = loadTsModule('src/runtime/companion-presets.ts', {
+      './instance-config': { resolveInstanceDataRoot: async (dir) => path.join(dir, 'data') },
+      './operations': { checkSignal: () => {} },
+    });
+    const presetRoot = path.join(ROOT, 'resources', 'companion-presets');
+    const upgraded = await presets.upgradeCompanionPresetIfPresent(serverDir, presetRoot);
+    assert.equal(upgraded, true);
+
+    const upgradedThemeBytes = fs.readFileSync(path.join(dataDefault, 'themes', 'SC Bordeaux.json'));
+    const upgradedHash = crypto.createHash('sha256').update(upgradedThemeBytes).digest('hex').toUpperCase();
+    assert.equal(upgradedHash, '8CD2106FB4CDB4083BDE12747B3E9EDDC6995F4EB68F02CF46B044C5E2765FD4');
+
+    const settingsAfter = JSON.parse(fs.readFileSync(path.join(dataDefault, 'settings.json'), 'utf8'));
+    assert.equal(settingsAfter.power_user.theme, 'My Custom Theme');
+    assert.equal(settingsAfter.power_user.main_text_color, '#112233');
+    assert.equal(settingsAfter.background.name, 'my-wallpaper.png');
+
+    const markerAfter = JSON.parse(fs.readFileSync(path.join(serverDir, '.sillyclient', 'companion-presets', 'sc-bordeaux.json'), 'utf8'));
+    assert.equal(markerAfter.revision, 5);
+    assert.equal(markerAfter.themeSha256, '8CD2106FB4CDB4083BDE12747B3E9EDDC6995F4EB68F02CF46B044C5E2765FD4');
+
+    // Second call is idempotent no-op
+    const secondRun = await presets.upgradeCompanionPresetIfPresent(serverDir, presetRoot);
+    assert.equal(secondRun, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

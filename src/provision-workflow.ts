@@ -11,7 +11,7 @@ import * as paths from './runtime/paths';
 import * as proc from './runtime/process';
 import * as utils from './runtime/utils';
 import * as instanceStore from './runtime/instances';
-import { installCompanionPreset, type CompanionPresetTransaction } from './runtime/companion-presets';
+import { installCompanionPreset, upgradeCompanionPresetIfPresent, type CompanionPresetTransaction } from './runtime/companion-presets';
 import { checkSignal, delay, type OperationContext } from './runtime/operations';
 import { assertPlainPath } from './runtime/cleanup';
 import { directoryContentIdentity } from './runtime/migration';
@@ -336,6 +336,15 @@ export async function executeProvisionWorkflow(
         signal: context.signal,
       });
       log(companionPresetTransaction.applied ? '已应用 SC Bordeaux 主题预设' : 'SC Bordeaux 主题预设已就绪');
+    } else if (!createdThisRun) {
+      try {
+        const upgraded = await upgradeCompanionPresetIfPresent(targetServerDir, undefined, {
+          signal: context.signal,
+        });
+        if (upgraded) log('已原地升级 SC Bordeaux 主题预设至 v3.17');
+      } catch (error: any) {
+        log(`SC Bordeaux 主题预设原地升级跳过: ${error?.message || error}`, 'info');
+      }
     }
     if (opts.preinstall?.extensionIds.length) {
       progress(83, '安装预设扩展');
